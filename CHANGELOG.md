@@ -6,6 +6,268 @@ exact build.
 `VERSIONS.txt` is the short form of this file — one or two lines per version. Both are maintained;
 this one carries the reasoning, that one is the index.
 
+## 0.11.6
+
+**A restored job is listening from the first tick after load, like RS's and Cable Tiers' own
+crafters.**
+
+### What happened
+
+Wraith, 2026-09-16, ATM10(3) on 0.11.5. A 1000x lava lamp job — root pattern in the multiblock, glass
+from an Unobtainium Furnace behind a Cable Tiers Elite Autocrafter, lava buckets from a Mekanism
+tank behind another — was saved and quit at 23:50:31 and reloaded at 23:52:40. 0.11.5 did what it
+was for: the monitor opened, with the job in it once. The job then made **all 1000 lamps and never
+finished**, sitting at 100% with 64 sand still "Processing".
+
+The plan asked for 63 furnace batches of 64 glass, 4,032 in all. 4,000 went into lamps and the job
+held 30, so it had received 4,030. RS only counts an external batch done when its whole output has
+come back, so the last one sat at 62 of 64 forever. The 2 missing glass were loose in storage.
+
+### Why
+
+A job only catches an output that is inserted while it is listening — `TaskImpl.beforeInsert`, via
+the storage listener `setNetwork` attaches. The rest is timing, all of it in RS's source:
+
+- RS never joins a container straight away. `initializeNetworkNodeContainer` queues the join with
+  `ServerListener.queue`, and the queue drains at `ServerTickEvent.Pre` — the start of the next tick,
+  before any block entity ticks.
+- RS's and Cable Tiers' crafters queue their join in `clearRemoved`, as they load, so they are on the
+  network before the first block entity tick. (Cable Tiers' `TieredAutocrafterBlockEntity` extends
+  RS's `AbstractBaseNetworkNodeContainerBlockEntity`; its node is fixed by tier, Mega at 54.)
+- The Controller queued nothing on load. Its node's size is fixed at construction and not known
+  until a scan, so it scanned on its first tick and joined the tick after.
+
+That left **exactly one tick** in which a neighbouring crafter imports into storage and the job is
+not listening — which is precisely the tick a Cable Tiers crafter makes its first imports.
+
+### The fix: the size it was saved at
+
+Suggested by Wraith. The Controller now writes the size its node was built at (`capacity`) beside
+its jobs, and `clearRemoved` builds the node at that size, installs the restored jobs and queues the
+join — alongside every other crafter loaded that tick. The first scan still decides: if it agrees
+(the structure was not changed while unloaded, which is nearly always) `ensureCapacity` finds
+nothing to do; if it disagrees, that is an ordinary resize and carries the jobs across.
+
+It is a starting guess, not a belief about the world. It is also not the endless recreate loop
+`clearRemoved` used to warn about: that came from joining at size *zero*, which always disagreed with
+the scan. The guess is one-shot, so a block entity built by `requestRecreate` has none and takes the
+ordinary path — a stale guess causes at most one resize, then there is nothing left to guess from.
+Worlds saved before 0.11.6, and structures that never formed, load exactly as they did before.
+
+Two other options were considered and set aside: scanning the structure in `clearRemoved` (neighbouring
+chunks are not guaranteed loaded yet, and a structure can span them), and a Mega-style fixed-size node
+at the largest possible capacity (removes the resize path entirely, but RS walks the whole pattern
+array on every join and power change, up to 148,176 slots, and that was not measured). Not closed by
+this: the brief gap when a structure is resized *mid-job*, where the old block entity leaves the
+network before the new one joins.
+
+### Tests, and a comment that was wrong
+
+- **`aRestoredJobCatchesOutputOnTheFirstTickAfterLoad`** reloads a Controller holding a job that is
+  waiting for 4 glass, and one tick later inserts 2 glass into the network. Written and run *before*
+  the fix: on 0.11.5 it failed with *"the restored job caught 0. Its node had not joined a network
+  yet"*. One tick is deterministic, not lucky: a Controller that queued its join as it loaded has been
+  drained at that tick's `Pre`; one that waits for its first scan cannot have been, whatever order
+  the block entity and test phases run in within the tick. With the fix it passes; with
+  `joinAtSavedCapacity()` switched off it fails again with the same message.
+- **`aStructureLoadedAtItsSavedSizeStillPushesItsPatterns`** guards the one new risk. On a cache hit
+  `ensureCapacity` returns early and skips the Controller's own `markAllDirty`, so a reload could
+  have produced a crafter that looks fine and holds no patterns. It reloads both the storage and the
+  Controller, and checks the Controller was *not* rebuilt, since a rebuild re-queues everything and
+  would make the test pass on a miss.
+
+  The first comment written for it claimed patterns survive because Pattern Storage's
+  `loadAdditional` calls `markAllDirty`. **Switching that call off left the test passing**, which is
+  how the second route turned up: RS's `ContainerUtil.read` restores each slot through
+  `PatternInventory.setItem`, and that fires the inventory listener, which marks the slot dirty.
+  Either route alone is enough; with both off the test fails with *"holds no patterns"*. It was the
+  only test that failed, so nothing else in the suite covers a runtime pattern insert being pushed
+  through the listener — noted, not addressed here.
+- `aRestoredTaskIsReportedToTheNetworkOnce` now strips `capacity` from its saved tag, so it keeps
+  testing what happens to a Controller that loads *without* a size — the RS-joins-us-first path,
+  which every pre-0.11.6 world still takes.
+
+31 gametests, 46 shape cases, 25 refresh scenarios, 145 asset checks, 56 recipe scenarios, 12
+join-grace scenarios, 14 budget checks, 6 task-persistence checks.
+
+**Not yet confirmed in game.**
+
+## 0.11.5
+
+**A restored job no longer disconnects you when you open the autocrafting monitor.**
+
+Found by Wraith on 2026-09-16 within an hour of 0.11.4 going in. A 1000x lava lamp job — root
+pattern in the multiblock, glass from an Unobtainium Furnace and lava buckets from a Mekanism tank
+behind two Cable Tiers Elite Autocrafters — was saved and quit at 16:42:52 and reloaded at 16:45:52.
+It came back **correctly**: 57.2% done, 428 lamps crafted, 768 sand in the furnace, the whole tree
+intact. That is 0.11.4 doing its job. Then opening the autocrafting monitor at 16:46:55 threw the
+player out of the world:
+
+```
+Failed to open a screen with advanced data: IllegalStateException: Duplicate key 1335b406-...
+```
+
+### Why
+
+`AbstractAutocraftingMonitorContainerMenu` collects task statuses into a map keyed by task id, and
+`AutocraftingNetworkComponentImpl.getStatuses` builds that list by flat-mapping
+`getTaskStatuses()` across **every provider**. Two providers holding the same task is two identical
+statuses, and the menu throws while opening.
+
+The second provider came from Refined Storage itself. `NetworkBuilderImpl.mergeNetworksOfNodes`
+adds **every container `findConnections` discovers**, and `ConnectionProviderImpl` discovers them
+through the capability — so when a cable next to the Controller initialises on chunk load, RS
+reaches in, calls `containerProvider()`, and puts our container on the network without our code
+running at all. That container wraps whatever node exists at that moment: the empty starting one,
+onto which 0.11.4's `loadAdditional` had just put the restored task. The first refresh then built
+the correctly sized node, carried the task onto it, and initialised a second container. Same task,
+two nodes, both on the network.
+
+### Two defects, not one
+
+Chasing it turned up a second, older one underneath.
+
+**The duplicate status** was new in 0.11.4. Restored and adopted tasks now go to `pendingTasks`
+instead of onto the node, and `installPendingTasks` moves them onto the node only at the moment that
+node joins — from `joinNetworkIfNeeded` and from `rebuildNode`, the two places a container is
+initialised, and nowhere else. The rule is *a task is only ever on the node the network is actually
+being handed*. `saveAdditional`, `markTaskProgress` and `requestRecreate` all read `runningTasks()`,
+which is node and pending together, so a save landing between load and join cannot write the jobs
+out of existence.
+
+**The orphaned container** predates task persistence. `ensureCapacity` trusted its own
+`joinedNetwork` flag, which nothing sets when RS joins us through the capability. So it built a
+second container and abandoned the first on the network for good. That was harmless for statuses
+while the abandoned node held nothing, but nothing ever removed it either, and tearing the block down
+later trips RS's own validation: *"The removed container should be present in the removed entries,
+but isn't"*. `ensureCapacity` now brings the flag up to date from `node.getNetwork()` first, which
+routes an RS-joined structure through the existing `requestRecreate` path and removes the old
+container cleanly. `setRemoved` asks the node directly instead of the flag, covering a chunk that
+unloads before the first refresh ever runs.
+
+### Getting the test right took three attempts, and two were wrong
+
+Recorded because the wrong turns are the useful part.
+
+1. `aRestoredTaskIsReportedToTheNetworkOnce` saves a Controller with a task, drops the block entity,
+   loads a fresh one, and calls `containerProvider().initialize(...)` before the first refresh —
+   standing in for RS's merge. Against 0.11.4 it failed with **"the network reports 2 statuses for 1
+   restored job"**, which is the crash exactly.
+2. With only the pending-tasks fix in, it passed — but the log showed a failed chunk save at
+   shutdown, citing RS's removed-container error. **I blamed the test's `removeBlockEntity` call**,
+   reasoning that dropping a block entity under a standing block was the trap `requestRecreate`
+   documents, and rewrote the test to break and re-place the block instead. That was wrong twice
+   over: `requestRecreate` does exactly that `removeBlockEntity` call itself, and the rewrite sent
+   the test through an unform/reform cycle — a different load path from the report — where the
+   orphan crashed the server before the assertion was ever reached.
+3. Reading the actual stack (`ensureCapacity` → `requestRecreate` → `removeBlockEntity` →
+   `setRemoved` → `NetworkBuilderImpl.remove`) showed the error was the orphan, not the test. The
+   test went back to its original form, and the orphan got its own fix.
+
+A first attempt to reinstate the bug also went wrong: the source is CRLF, two of four multi-line
+reverts silently failed to match, and the run reported "0 statuses" — a lost task rather than a
+duplicated one. It was not counted.
+
+### The bug, reinstated
+
+With all four changes reverted, faithfully to 0.11.4: **"the network reports 2 statuses for 1
+restored job"**, plus the orphan's removed-container error at shutdown. With them in: all 29
+gametests pass and neither appears.
+
+29 gametests, 46 shape cases, 25 refresh scenarios, 145 asset checks, 56 recipe scenarios, 12
+join-grace scenarios, 14 budget checks, 6 task-persistence checks.
+
+**Not yet confirmed in game.** The world Wraith was testing in should load cleanly on this build — the
+duplicate was only ever in memory, and `saveAdditional` wrote the Controller's own node, which held
+the task once — but that is expected, not observed.
+
+## 0.11.4
+
+**Crafting jobs survive a reload. They did not before, and nothing said so.**
+
+Reported by Wraith on 2026-09-15, in a test that was looking for something else. A 1000-cake job
+whose root pattern lived in the multiblock was **lost across a clean save-and-quit**: no task in
+the autocrafting monitor on rejoin, the two buckets that had been sitting in the task's internal
+storage gone, one milk bucket left. The same job rooted in a Cable Tiers autocrafter, with the
+multiblock only supplying patterns, came back fine — which is what pointed at this mod rather than
+at Refined Storage or at rstweaks.
+
+### Why it happened
+
+Refined Storage persists running tasks in **exactly one place**: `AutocrafterBlockEntity.`
+`saveAdditional` walks `PatternProviderNetworkNode.getTasks()` and encodes each one by hand. Nothing
+on the node, on the network, or in the task itself saves anything — a task is a plain object owned
+by whatever block entity holds the node, and RS's autocrafter is the only owner RS ships. Cable
+Tiers carries its own copy of the same code, which is why its crafter survived.
+
+`ControllerBlockEntity` owns such a node and, until now, **had no `saveAdditional` at all**. That
+was a deliberate design point — the structure is recomputed from the world every refresh and
+patterns live in the Pattern Storage blocks, so there was nothing to save. Tasks are the one thing
+that is neither derived from the world nor stored in a block, and they arrived without anyone
+noticing that the "nothing to save" claim had stopped being true.
+
+### The second half, which needs no reboot to hit
+
+`requestRecreate` throws the block entity away and builds a fresh one whenever pattern capacity
+changes, because `PatternProviderNetworkNode` fixes its slot count at construction. Its comment
+said, correctly at the time, that nothing there was worth keeping. So **adding one Pattern Storage
+block to a busy crafter cancelled every job it was running**, silently, with no reload involved.
+Fixing only the save would have left that, and it would have read as the same bug coming back.
+Tasks now move to the new node in `rebuildNode`, and to the new block entity in `adoptTasks` — as
+live objects, not a snapshot round trip.
+
+### Reaching RS's encoder
+
+`TaskSnapshotPersistence` is **package-private**. Cable Tiers solved that by vendoring all 438 lines
+of it. `TaskPersistence` reaches it by name instead, for three reasons: this mod's whole
+relationship with RS is "public API, no internals, no mixins, no bytecode-exact pin"; the NBT format
+stays RS's, so what is written here is what RS itself would read; and the one advantage a copy has —
+it cannot break quietly — is available to reflection too, as a build-time check.
+
+That check is `./gradlew taskPersistenceCheck`, wired into `check`, so `build` runs it: it resolves
+both methods against the Refined Storage jar in `libs/` and fails the build naming what it could not
+find. A vendored copy would keep compiling happily while its idea of RS's format went stale.
+
+Whether `setAccessible` crosses a NeoForge module was **observed, not reasoned** — the same way
+0.7.2 settled it for `PatternImport`, which has reached a private field of RS's own
+`AutocrafterBlockEntity` ever since. The gametests below do it in a real run. (There is a stale note
+in `StructureGameTests` saying the opposite, about RS's `stepBehavior` field; it predates
+`PatternImport` and was never retested.)
+
+### Keeping the chunk dirty
+
+`saveAdditional` is not enough on its own. Even the full flush at shutdown writes only chunks whose
+unsaved flag is set — `ChunkMap.save` returns early on `!chunk.isUnsaved()` — so a block entity that
+never says it changed keeps whatever the last write happened to contain. RS's autocrafter never says
+it either and gets away with it, because pushing items around dirties its chunk for it; a Controller
+crafting into somebody else's machine can go a whole job without touching its own.
+
+So `markTaskProgress` marks the chunk every tick **while a job is running**, and not at all
+otherwise. Every tick rather than on a change of task count, because the count is not what needs
+saving — progress is: marking only at the start and end of a job means the disk holds whatever the
+last autosave caught, and a quit twenty minutes later rolls the job back to there.
+
+### The tests, and the bug reinstated to prove them
+
+Two gametests, `aRunningTaskIsWrittenToNbtAndReadBack` and
+`aRunningTaskSurvivesTheStructureGrowing`. The first plants a task, saves the block entity to NBT
+and loads it into a *separate* block entity, asserting the id, the amount, the pattern, the state
+and the internal storage **by name** — that last one because it is the half of the report that costs
+a player materials. The second asserts the block entity really was rebuilt before asserting the task
+survived, so it cannot pass against a build where the resize never happened.
+
+Both were confirmed by putting the bug back. With the three lines neutered they fail with *"the
+Controller saved no tasks tag with a task running"* and *"the structure grew by one Pattern Storage
+block and the running job count went from 1 to 0"*. That is the step 0.9.x recorded as the one that
+turns a test into evidence.
+
+28 gametests, 46 shape cases, 25 refresh scenarios, 145 asset checks, 56 recipe scenarios, 12
+join-grace scenarios, 14 budget checks, 6 task-persistence checks.
+
+**Not yet confirmed in game.** The gametests cover the encode, the tag, the reload and the resize.
+What they cannot cover is a real RS-planned task, with real patterns and a real network, across a
+real save-and-quit — which is the test that found this, and the one that closes it.
+
 ## 0.11.3
 
 **The running Controller screen glows with or without shaders.**

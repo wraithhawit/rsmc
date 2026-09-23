@@ -1,8 +1,12 @@
 package com.wraithhawit.rsmbac.block;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import javax.annotation.Nullable;
 
 import com.refinedmods.refinedstorage.api.autocrafting.Pattern;
+import com.refinedmods.refinedstorage.api.autocrafting.task.Task;
 import com.refinedmods.refinedstorage.api.network.Network;
 import com.refinedmods.refinedstorage.api.network.energy.EnergyNetworkComponent;
 import com.refinedmods.refinedstorage.api.network.impl.node.patternprovider.PatternProviderNetworkNode;
@@ -28,6 +32,10 @@ import com.wraithhawit.rsmbac.structure.StructurePower;
 import com.wraithhawit.rsmbac.structure.StructureStepBehavior;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.HolderLookup.Provider;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -51,6 +59,15 @@ import net.minecraft.world.level.block.state.BlockState;
  * it, and its belief about the structure can drift from the blocks that are actually there. A
  * controller <em>block</em> is not the same mistake as a controller <em>object that remembers</em>
  * -- but it is the thing that invites it.
+ *
+ * <h2>The one thing it does save</h2>
+ *
+ * <p>Running crafting tasks, and only because there is nowhere else for them to live: a task is a
+ * plain object held by the pattern provider node, and Refined Storage saves one only where a block
+ * entity does it by hand. That is not a belief about the structure -- it is a job in progress, it
+ * cannot be recomputed from the world, and losing it eats the player's materials. See
+ * {@link TaskPersistence}, and {@link #adoptTasks} for why the node swapping underneath them is not
+ * the same as the job ending.
  */
 public class ControllerBlockEntity extends BlockEntity {
     /**
@@ -104,7 +121,14 @@ public class ControllerBlockEntity extends BlockEntity {
      * which case the container is never initialised -- and asking RS to remove a container it never
      * received is a hard crash: {@code NetworkBuilderImpl.remove} validates that the container is
      * present and throws "The removed container should be present in the removed entries, but
-     * isn't". This is the only thing that knows whether a remove is legal.
+     * isn't".
+     *
+     * <p><strong>It is not the truth, only a record of what this block entity did.</strong> Refined
+     * Storage can put our container on a network without asking -- a neighbouring cable's
+     * initialise discovers it through the capability and merges it in -- and nothing sets this flag
+     * when that happens. Trusting it alone orphaned a container on the network and, in 0.11.4,
+     * reported every restored task twice. So {@link #ensureCapacity} brings it up to date from
+     * {@code node.getNetwork()}, and {@link #setRemoved} asks the node directly.
      */
     private boolean joinedNetwork;
 
@@ -210,9 +234,13 @@ public class ControllerBlockEntity extends BlockEntity {
         }
         final long started = System.nanoTime();
         this.node.doWork();
+        // Outside the measurement below, which prices the crafting engine and must not be made to
+        // look slower by the bookkeeping that follows it.
+        final long worked = System.nanoTime() - started;
+        this.markTaskProgress();
         // nanoTime rather than the game clock: this is an elapsed interval, and a monotonic source
         // cannot hand back a negative one if the wall clock moves under us.
-        this.budget.record(System.nanoTime() - started, allowed, rate, budgetNanos);
+        this.budget.record(worked, allowed, rate, budgetNanos);
         // Every tick, and deliberately not part of the refresh above.
         //
         // Handing patterns over used to happen only inside refreshStateOccasionally, so it inherited
@@ -353,6 +381,10 @@ public class ControllerBlockEntity extends BlockEntity {
         // which is a hard crash on the way out: "The removed container should be present in the
         // removed entries, but isn't". The gametests caught exactly that. ShellBlockEntity has
         // always done it this way; this now matches.
+        //
+        // Before initialize, not after: a job restored into a structure that is not formed still
+        // belongs on the node the network is about to receive. See installPendingTasks.
+        this.installPendingTasks();
         this.containerProvider().initialize(currentLevel, null);
         this.joinedNetwork = true;
         // The starting node is built with zero capacity, so nothing is claimed that is not true.
@@ -363,19 +395,125 @@ public class ControllerBlockEntity extends BlockEntity {
         if (capacity == this.builtCapacity && this.containerProvider != null) {
             return;
         }
+        // Refined Storage may already have put our container on a network without asking us.
+        // NetworkBuilderImpl.mergeNetworksOfNodes adds every container findConnections discovers,
+        // and ConnectionProviderImpl discovers them through the capability -- so a cable next to
+        // this block initialising on chunk load reaches in, calls containerProvider(), and joins
+        // the starting node while joinedNetwork is still false.
+        //
+        // Trusting the flag then built a second container below and abandoned the first on the
+        // network for good: nothing ever removes it, and breaking the block later trips RS's own
+        // "The removed container should be present in the removed entries" validation. It also
+        // put 0.11.4's restored tasks on the network twice. The node's own network is the truth.
+        if (!this.joinedNetwork && this.containerProvider != null && this.node.getNetwork() != null) {
+            this.joinedNetwork = true;
+        }
         if (this.joinedNetwork) {
             // Already on the network at a different size. The node cannot be swapped in place, so
             // this is done by rebuilding the block entity on the next tick.
             this.requestRecreate(currentLevel);
             return;
         }
-        this.node = new PatternProviderNetworkNode(this.node.getEnergyUsage(), capacity);
+        this.rebuildNode(capacity);
         this.containerProvider = this.buildContainerProvider();
         this.containerProvider.initialize(currentLevel, null);
         this.joinedNetwork = true;
         this.builtCapacity = capacity;
         // The new node holds nothing, so everything has to be pushed into it again.
         StructurePatterns.of(currentLevel, this.worldPosition).markAllDirty();
+    }
+
+    /**
+     * Builds the node at a new size, carrying the running tasks across.
+     *
+     * <p>Patterns do not need carrying -- they live in the Pattern Storage blocks and are pushed in
+     * again -- but <strong>tasks have no other home</strong>. Dropping the old node without moving
+     * them is how a job planned in the multiblock disappears the moment the structure grows a block,
+     * and it is the same hole, in a different place, as the one {@link TaskPersistence} closes for a
+     * reload.
+     *
+     * <p><strong>Nothing is carried off the old node</strong>, and that is the whole point. See
+     * {@link #pendingTasks}: a job waiting to start is held there, not parked on a node that is
+     * about to be thrown away -- because a node this block entity has stopped using is not
+     * necessarily a node Refined Storage has stopped listening to.
+     */
+    private void rebuildNode(final int capacity) {
+        this.node = new PatternProviderNetworkNode(this.node.getEnergyUsage(), capacity);
+        this.installPendingTasks();
+    }
+
+    /**
+     * Jobs that belong to this structure but are not on its node yet.
+     *
+     * <h2>Why not simply {@code node.addTask} at the first opportunity</h2>
+     *
+     * <p>That is what 0.11.4 did, and it threw players out of their world. Refined Storage reaches
+     * this block through a capability that hands out a container wrapping <em>whatever
+     * {@code node} is at that moment</em> ({@code RsmcCapabilities}). On a chunk load a neighbouring
+     * cable's network rebuild can take that container while the node is still the empty starting
+     * one -- and {@code loadAdditional} had just put the restored task on exactly that node. The
+     * first refresh then built the correctly-sized node and initialised a <em>second</em> container,
+     * so the same task was on the network twice.
+     *
+     * <p>The autocrafting monitor does not tolerate that.
+     * {@code AutocraftingNetworkComponentImpl.getStatuses} flat-maps {@code getTaskStatuses()} over
+     * every provider, and {@code AbstractAutocraftingMonitorContainerMenu} collects the result into
+     * a map keyed by task id. Two identical statuses is
+     * {@code IllegalStateException: Duplicate key}, thrown while opening a screen -- which
+     * disconnects the player. Reported by Wraith on 2026-09-16 against a 1000x lava lamp job that
+     * had otherwise restored perfectly, at 57.2%.
+     *
+     * <p><b>None of this was visible before tasks were persisted.</b> The starting node held no
+     * patterns and no tasks, so a spare provider contributed nothing to anything. So the rule is not
+     * "avoid spare providers" -- it is <em>a task is only ever on the node that is actually joining
+     * the network</em>, which is what makes a spare provider harmless again.
+     * {@code aRestoredTaskIsReportedToTheNetworkOnce} is what holds it.
+     */
+    private final List<Task> pendingTasks = new ArrayList<>();
+
+    /**
+     * Moves the waiting jobs onto the node, at the moment that node is about to join a network.
+     *
+     * <p>Called from the two places a container is initialised and from nowhere else, so the node
+     * that receives a task is always the node the network is about to be handed. Before the join
+     * rather than after, so {@code addTask} runs while the node still has no parents and
+     * {@code onAddedIntoContainer} makes the single notification, rather than both firing.
+     */
+    private void installPendingTasks() {
+        if (this.pendingTasks.isEmpty()) {
+            return;
+        }
+        this.pendingTasks.forEach(this.node::addTask);
+        this.pendingTasks.clear();
+    }
+
+    /**
+     * Takes over the jobs a previous block entity at this position was running.
+     *
+     * <p>Called by {@link #requestRecreate}, which throws this block entity away to resize the node
+     * and builds a fresh one -- a path whose comment used to say, correctly at the time, that
+     * nothing here is worth keeping. Tasks made that false.
+     *
+     * <p>They go to {@link #pendingTasks} rather than onto the node, for the reason recorded there.
+     */
+    void adoptTasks(final List<Task> tasks) {
+        this.pendingTasks.addAll(tasks);
+    }
+
+    /**
+     * Every job this structure is responsible for, running or waiting to start.
+     *
+     * <p>The two halves have to be read together or not at all. Asking the node alone misses a job
+     * restored from disk that has not been installed yet -- and a save landing in that window would
+     * write the structure's own jobs out of existence.
+     */
+    public List<Task> runningTasks() {
+        if (this.pendingTasks.isEmpty()) {
+            return this.node.getTasks();
+        }
+        final List<Task> all = new ArrayList<>(this.node.getTasks());
+        all.addAll(this.pendingTasks);
+        return all;
     }
 
     /**
@@ -512,9 +650,14 @@ public class ControllerBlockEntity extends BlockEntity {
      * RS expects during a removal -- so {@code setRemoved} takes the container out cleanly and the
      * fresh block entity builds a node at the new size.
      *
-     * <p>Nothing is lost, because nothing here is worth keeping: capacity, patterns and speed are
-     * all derived from the world, and the patterns themselves live in the Pattern Storage blocks.
-     * The decision to keep them there pays for itself here.
+     * <p>Almost nothing is lost, because almost nothing here is worth keeping: capacity, patterns
+     * and speed are all derived from the world, and the patterns themselves live in the Pattern
+     * Storage blocks. The decision to keep them there pays for itself here.
+     *
+     * <p><strong>The exception is running tasks</strong>, which are derived from nothing and are
+     * the player's materials. They are handed to the fresh block entity by {@link #adoptTasks}. Not
+     * doing that meant adding one Pattern Storage block to a busy crafter silently cancelled every
+     * job it was running -- the same loss as a reload, triggered by a build step instead.
      *
      * <p>Deferred to the server's task queue rather than done inline, because this runs from inside
      * the block entity tick and removing a block entity while the level is iterating them is how you
@@ -530,10 +673,20 @@ public class ControllerBlockEntity extends BlockEntity {
             if (currentLevel.getBlockEntity(pos) != this) {
                 return;
             }
+            // Read before the removal, not after. Nothing in setRemoved() empties the task list --
+            // leaving the network only detaches the tasks from storage -- but a list read off a
+            // block entity that has already been torn down is the kind of thing that stays correct
+            // right up until it does not.
+            final List<Task> carried = List.copyOf(this.runningTasks());
             currentLevel.removeBlockEntity(pos);
             final BlockState state = currentLevel.getBlockState(pos);
             if (state.getBlock() instanceof ControllerBlock controllerBlock) {
                 final BlockEntity fresh = controllerBlock.newBlockEntity(pos, state);
+                if (fresh instanceof ControllerBlockEntity controller) {
+                    // Before setBlockEntity, so the jobs are already aboard the first time anything
+                    // ticks or looks at the new node.
+                    controller.adoptTasks(carried);
+                }
                 if (fresh != null) {
                     currentLevel.setBlockEntity(fresh);
                 }
@@ -614,10 +767,142 @@ public class ControllerBlockEntity extends BlockEntity {
             this.energyStored(), this.node.getEnergyUsage());
     }
 
+    /** Where the running jobs are written. RS's autocrafter spells it the same way. */
+    private static final String TAG_TASKS = "tasks";
+
+    /**
+     * How many tasks were running the last time the chunk was told it had changed.
+     *
+     * <p>Only so an idle Controller can tell that it is idle in one comparison. See
+     * {@link #markTaskProgress}.
+     */
+    private int markedTaskCount;
+
+    /**
+     * Keeps the chunk dirty while a job is running, so the job is actually written to disk.
+     *
+     * <p><strong>{@link #saveAdditional} is not enough on its own.</strong> Even a full flush at
+     * shutdown writes only chunks whose unsaved flag is set -- {@code ChunkMap.save} returns early
+     * on {@code !chunk.isUnsaved()} -- so a block entity that never says it changed keeps whatever
+     * the last write happened to contain. Refined Storage's autocrafter never says it either and
+     * gets away with it, because pushing items around dirties its chunk for it; a Controller
+     * crafting into somebody else's machine can go a whole job without touching its own chunk.
+     *
+     * <p>Every tick rather than on a change of task count, because the count is not what needs
+     * saving -- progress is. Marking only when a job starts and ends means the disk holds whatever
+     * progress the last autosave caught, and a quit twenty minutes later rolls the job back to
+     * there. A chunk lookup and a boolean, next to the crafting engine that just ran, is not a cost
+     * worth taking that for.
+     *
+     * <p>An idle Controller does not touch the chunk at all, which is what the remembered count is
+     * for: it is also what lets the tick where the last task finishes still mark, so the finished
+     * job is not resurrected by a stale save.
+     */
+    private void markTaskProgress() {
+        final int running = this.runningTasks().size();
+        if (running == 0 && this.markedTaskCount == 0) {
+            return;
+        }
+        this.markedTaskCount = running;
+        this.setChanged();
+    }
+
+    /** Where the size the node was last built at is written. See {@link #savedCapacity}. */
+    private static final String TAG_CAPACITY = "capacity";
+
+    /**
+     * The pattern capacity this structure had when it was saved, until {@link #clearRemoved} uses
+     * it. Zero when there is none: a new block, a world saved before 0.11.6, or a structure that
+     * never formed.
+     *
+     * <h2>Why a Controller that is otherwise stateless about its structure keeps this</h2>
+     *
+     * <p>Because being late onto the network loses the player's items. Refined Storage queues every
+     * join ({@code initializeNetworkNodeContainer} → {@code ServerListener.queue}) and drains the
+     * queue at {@code ServerTickEvent.Pre}, before any block entity ticks. RS's and Cable Tiers'
+     * crafters queue theirs in {@code clearRemoved}, as they load, so they are on the network before
+     * the first tick. Until 0.11.6 this block could not: its node's size is fixed at construction and
+     * the size is not known until a scan, so it waited for its first tick and joined the tick after.
+     *
+     * <p>That one tick is precisely when a neighbouring crafter makes its first imports, and a job
+     * only catches an output inserted while it is listening. Wraith's 1000x lava lamp job made every
+     * lamp and then never finished, 2 glass short, with 2 glass loose in storage.
+     * {@code aRestoredJobCatchesOutputOnTheFirstTickAfterLoad} reproduced it on 0.11.5.
+     *
+     * <h2>Why this does not make the Controller believe things about the world</h2>
+     *
+     * <p>It is a starting guess, not an answer. It sizes the node for the first join and nothing
+     * else; the first scan still decides. If the scan agrees -- the structure was not changed while
+     * it was unloaded, which is nearly always -- {@link #ensureCapacity} finds nothing to do. If it
+     * disagrees, that is an ordinary capacity change and takes the ordinary resize path, carrying the
+     * jobs across. A wrong guess costs exactly what every load cost before this existed.
+     *
+     * <p>And it is not the endless recreate loop that {@link #clearRemoved} used to warn about. That
+     * came from joining at size <em>zero</em>, which always disagreed with the scan. A guess taken
+     * from the structure's own last scan agrees with the next one unless the blocks moved.
+     */
+    private int savedCapacity;
+
+    /**
+     * Saves the jobs this structure is running, and the size its node was built at.
+     *
+     * <p>Speed, patterns and formed-ness are all read back out of the world, so writing them would
+     * only create a second answer that can disagree with the blocks. Tasks are the one thing here
+     * with no other home -- see {@link TaskPersistence}. The capacity is written only as a starting
+     * guess for the next load; {@link #savedCapacity} explains why it is safe.
+     */
+    @Override
+    protected void saveAdditional(final CompoundTag tag, final Provider registries) {
+        super.saveAdditional(tag, registries);
+        final ListTag tasks = TaskPersistence.encodeAll(this.runningTasks());
+        if (!tasks.isEmpty()) {
+            tag.put(TAG_TASKS, tasks);
+        }
+        // builtCapacity once a node has been built; otherwise whatever was loaded and not used yet,
+        // so a block entity saved before it ever reaches a level does not forget its guess.
+        final int capacity = this.builtCapacity > 0 ? this.builtCapacity : this.savedCapacity;
+        if (capacity > 0) {
+            tag.putInt(TAG_CAPACITY, capacity);
+        }
+    }
+
+    /**
+     * Restores the jobs -- into {@link #pendingTasks}, not onto the node.
+     *
+     * <p>The node that exists at this moment is the empty starting one: the structure has not been
+     * read yet, so its real pattern capacity is unknown until the first refresh, and that node will
+     * be replaced. <strong>Putting a task on it is what caused the Duplicate key disconnect in
+     * 0.11.4</strong> -- Refined Storage can take a container around it first, and then the task is
+     * on the network twice. {@link #pendingTasks} carries the reasoning.
+     *
+     * <p>A job therefore does not start until the structure has joined a network. That costs
+     * nothing: {@code doWork} does nothing unless the node is active, and the node is not made
+     * active until a formed, powered structure says so. A job waits out a broken or unpowered
+     * crafter instead of dying with it, which is the behaviour either way.
+     */
+    @Override
+    protected void loadAdditional(final CompoundTag tag, final Provider registries) {
+        super.loadAdditional(tag, registries);
+        if (tag.contains(TAG_TASKS, Tag.TAG_LIST)) {
+            this.adoptTasks(
+                TaskPersistence.decodeAll(tag.getList(TAG_TASKS, Tag.TAG_COMPOUND)));
+            this.markedTaskCount = this.runningTasks().size();
+        }
+        // Read here, used in clearRemoved: a chunk load calls loadAdditional first and clearRemoved
+        // once the block entity is being placed into the level, which is the earliest a join can be
+        // queued.
+        this.savedCapacity = tag.getInt(TAG_CAPACITY);
+    }
+
     @Override
     public void setRemoved() {
         super.setRemoved();
-        if (this.containerProvider != null && this.joinedNetwork && this.node.getNetwork() != null) {
+        // Not gated on joinedNetwork. The node having a network already proves RS holds our
+        // container -- this.node and this.containerProvider are only ever replaced together -- and
+        // that covers the case the flag cannot see: RS joining us through the capability before
+        // the first refresh, then the chunk unloading before we notice. The flag's original job,
+        // refusing to remove a container RS never received, is done by the network check alone.
+        if (this.containerProvider != null && this.node.getNetwork() != null) {
             this.containerProvider.remove(this.level);
             this.joinedNetwork = false;
         }
@@ -626,14 +911,56 @@ public class ControllerBlockEntity extends BlockEntity {
     @Override
     public void clearRemoved() {
         super.clearRemoved();
-        // Deliberately does NOT join the network here.
+        // Joins here ONLY when the structure was saved with a size -- and otherwise, deliberately,
+        // does not.
         //
-        // The node's pattern capacity is fixed at construction, and at this point the structure has
-        // not been read yet -- so joining now means joining at size zero, discovering the real size
-        // a tick later, and rebuilding. Which rebuilds into another size-zero node, and so on: an
-        // endless recreate loop that showed up as a structure that never powered on.
+        // Without a size, the node's pattern capacity is fixed at construction and the structure has
+        // not been read yet, so joining now means joining at size zero, discovering the real size a
+        // tick later, and rebuilding. Which rebuilds into another size-zero node, and so on: an
+        // endless recreate loop that showed up as a structure that never powered on. The first
+        // refresh joins instead, once the size is known.
         //
-        // The first refresh joins, once the size is known. An unformed structure therefore is not
-        // on the network at all, which is also the more honest answer.
+        // With a size, joining here is what puts restored jobs on the network as early as RS's and
+        // Cable Tiers' own crafters, before any block entity ticks. See savedCapacity.
+        this.joinAtSavedCapacity();
+    }
+
+    /**
+     * Joins the network at the size this structure was saved with, so its jobs are listening from
+     * the first tick after load.
+     *
+     * <p>One shot: the guess is spent on the first join. A block entity built by
+     * {@link #requestRecreate} has no guess and takes the ordinary first-refresh path, which is also
+     * why a stale guess cannot loop -- after the one resize it causes, there is nothing left to
+     * guess from.
+     *
+     * <p>Patterns are not re-queued here, and do not need to be. On a cache hit
+     * {@link #ensureCapacity} returns early and skips its own {@code markAllDirty}; the patterns get
+     * pushed anyway because loading a Pattern Storage block queues every stored pattern, <b>twice
+     * over</b>. RS's {@code ContainerUtil.read} restores each slot through
+     * {@code PatternInventory.setItem}, which fires the inventory listener, which marks the slot
+     * dirty; and {@code PatternStorageBlockEntity.loadAdditional} then calls {@code markAllDirty}
+     * as well, not trusting a bulk read to fire the listener. Either alone is enough -- switching
+     * off only one left {@code aStructureLoadedAtItsSavedSizeStillPushesItsPatterns} passing, and it
+     * fails only with both off. It holds this because "a crafter that silently has no patterns" is
+     * the failure this would be.
+     */
+    private void joinAtSavedCapacity() {
+        final Level currentLevel = this.level;
+        if (this.savedCapacity <= 0 || this.joinedNetwork
+            || currentLevel == null || currentLevel.isClientSide()) {
+            return;
+        }
+        final int capacity = this.savedCapacity;
+        this.savedCapacity = 0;
+        // Installs the restored jobs onto the node being joined, which is the one invariant
+        // pendingTasks exists to keep.
+        this.rebuildNode(capacity);
+        this.containerProvider = this.buildContainerProvider();
+        // Queued by RS, not immediate: it drains at the next tick's Pre, alongside every other
+        // crafter loaded in this tick, and before any of them ticks.
+        this.containerProvider.initialize(currentLevel, null);
+        this.joinedNetwork = true;
+        this.builtCapacity = capacity;
     }
 }

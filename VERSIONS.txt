@@ -8,6 +8,30 @@ gets an entry in each.
 The rule is adopted from rstweaks, where it was learned the hard way: versions 0.2.18
 through 0.2.46 of that mod were never written down and the detail is unrecoverable.
 
+0.11.6
+------
+  RESTORED JOBS LISTEN FROM THE FIRST TICK - the Controller saves the size its node was built at and
+  joins at that size in clearRemoved, like RS's and Cable Tiers' crafters, instead of a tick after
+  its first scan. Fixes the lava lamp job that made all 1000 lamps and hung 2 glass short: a
+  neighbouring crafter imported them in that one tick. The scan still decides; a stale size is one
+  ordinary resize. NOT yet confirmed in game.
+
+0.11.5
+------
+  RESTORED JOBS NO LONGER CRASH THE AUTOCRAFTING MONITOR - 0.11.4 restored tasks correctly but put
+  them on the network twice (Duplicate key disconnect). RS joins our container through the
+  capability before our first refresh; restored tasks now wait in pendingTasks until the node that
+  is actually joining. Also fixes an older orphaned-container bug found underneath: ensureCapacity
+  trusted a flag RS never sets. NOT yet confirmed in game.
+
+0.11.4
+------
+  CRAFTING JOBS SURVIVE A RELOAD - the Controller now saves its running tasks, which nothing did
+  before: RS persists tasks only in the block entity that owns the node, by hand. Also carries them
+  across the block-entity rebuild a capacity change forces, so growing a busy crafter no longer
+  cancels every job. TaskPersistence reaches RS's package-private encoder by name;
+  taskPersistenceCheck fails the build if that name ever moves. NOT yet confirmed in game.
+
 0.11.3
 ------
   THE RUNNING SCREEN GLOWS WITHOUT SHADERS - a fullbright cutout overlay on the front face, RS's own

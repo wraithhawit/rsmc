@@ -77,8 +77,18 @@ tasks.register('assetCheck', JavaExec) {
     workingDir = projectDir
 }
 
+// Reflection is what reaches Refined Storage's task encoder, so this is what makes a
+// rename over there fail the build here rather than fail a save in somebody's world.
+tasks.register('taskPersistenceCheck', JavaExec) {
+    group = 'verification'
+    description = "Proves the Controller can still reach Refined Storage's task encoder."
+    classpath = sourceSets.main.runtimeClasspath + sourceSets.main.compileClasspath
+    mainClass = 'com.wraithhawit.rsmbac.test.HeadlessTaskPersistenceCheck'
+}
+
 tasks.named('check').configure {
-    dependsOn 'shapeCheck', 'assetCheck', 'refreshCheck', 'recipeCheck', 'joinGraceCheck', 'budgetCheck'
+    dependsOn 'shapeCheck', 'assetCheck', 'refreshCheck', 'recipeCheck', 'joinGraceCheck',
+        'budgetCheck', 'taskPersistenceCheck'
 }
 
 // Refined Storage is compileOnly, so nothing puts it on a run's classpath and a dev

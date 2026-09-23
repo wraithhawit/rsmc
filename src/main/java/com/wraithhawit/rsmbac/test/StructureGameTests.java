@@ -2,6 +2,7 @@ package com.wraithhawit.rsmbac.test;
 
 import java.lang.reflect.Field;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -10,8 +11,24 @@ import com.refinedmods.refinedstorage.neoforge.api.RefinedStorageNeoForgeApi;
 
 import javax.annotation.Nullable;
 
+import com.refinedmods.refinedstorage.api.autocrafting.Ingredient;
+import com.refinedmods.refinedstorage.api.autocrafting.status.TaskStatus;
+import com.refinedmods.refinedstorage.api.autocrafting.Pattern;
+import com.refinedmods.refinedstorage.api.autocrafting.PatternLayout;
+import com.refinedmods.refinedstorage.api.autocrafting.task.Task;
+import com.refinedmods.refinedstorage.api.autocrafting.task.TaskId;
+import com.refinedmods.refinedstorage.api.autocrafting.task.TaskImpl;
+import com.refinedmods.refinedstorage.api.autocrafting.task.TaskSnapshot;
+import com.refinedmods.refinedstorage.api.autocrafting.task.TaskState;
+import com.refinedmods.refinedstorage.api.network.Network;
+import com.refinedmods.refinedstorage.api.network.autocrafting.AutocraftingNetworkComponent;
+import com.refinedmods.refinedstorage.api.network.storage.StorageNetworkComponent;
+import com.refinedmods.refinedstorage.api.core.Action;
 import com.refinedmods.refinedstorage.api.network.impl.node.patternprovider.PatternProviderNetworkNode;
 import com.refinedmods.refinedstorage.api.resource.ResourceAmount;
+import com.refinedmods.refinedstorage.api.resource.list.MutableResourceList;
+import com.refinedmods.refinedstorage.api.resource.list.MutableResourceListImpl;
+import com.refinedmods.refinedstorage.api.storage.Actor;
 import com.refinedmods.refinedstorage.common.api.support.network.InWorldNetworkNodeContainer;
 import com.refinedmods.refinedstorage.common.autocrafting.CraftingPatternState;
 import com.refinedmods.refinedstorage.common.autocrafting.PatternState;
@@ -28,6 +45,7 @@ import com.wraithhawit.rsmbac.RSMBAC;
 import com.wraithhawit.rsmbac.block.ControllerBlock;
 import com.wraithhawit.rsmbac.block.ControllerState;
 import com.wraithhawit.rsmbac.block.PatternStorageBlockEntity;
+import com.wraithhawit.rsmbac.content.RsmcBlockEntities;
 import com.wraithhawit.rsmbac.content.RsmcBlocks;
 import com.wraithhawit.rsmbac.menu.StructurePatterns;
 import com.wraithhawit.rsmbac.structure.CpuTier;
@@ -39,6 +57,7 @@ import com.wraithhawit.rsmbac.structure.MultiblockShape.Result;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
@@ -51,6 +70,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.gametest.GameTestHolder;
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate;
@@ -1500,6 +1520,625 @@ public final class StructureGameTests {
         stack.set(DataComponents.INSTANCE.getStonecutterPatternState(), new StonecutterPatternState(
             new ItemResource(Items.STONE), new ItemResource(Items.STONE_BRICKS)));
         return stack;
+    }
+
+    /**
+     * A job running in the multiblock is written to disk and read back.
+     *
+     * <h2>The bug this pins</h2>
+     *
+     * <p>Until 0.11.4 the Controller had no {@code saveAdditional} at all, and Refined Storage
+     * saves running tasks in exactly one place: the block entity that owns the pattern provider,
+     * by hand. So a job planned in the multiblock died on unload -- confirmed in game on
+     * 2026-09-15, where a 1000-cake job rooted here vanished across a clean save-and-quit (no task
+     * in the monitor, and the two buckets sitting in its internal storage gone with it) while the
+     * same job rooted in a Cable Tiers autocrafter came back.
+     *
+     * <p>The whole path is exercised: the reflective reach into RS's package-private encoder, the
+     * tag the Controller writes, and a <em>separate</em> block entity reading it back. Round-
+     * tripping through NBT rather than asserting on the object, because the object was never the
+     * part that was broken.
+     *
+     * <p>In a gametest and not headless because encoding a resource goes through
+     * {@code ResourceCodecs}, which dispatches on a registry the platform fills in during mod
+     * loading. {@code taskPersistenceCheck} pins the reflective lookup at build time; this pins
+     * that it produces something a reload can actually use.
+     *
+     * <p>The internal storage is asserted <b>by name</b>, because that is the half of the report
+     * that costs a player materials: a task that comes back without what it had already extracted
+     * is a job that will never finish and a stack that no longer exists anywhere.
+     */
+    @GameTest(template = "empty8", timeoutTicks = 200)
+    public static void aRunningTaskIsWrittenToNbtAndReadBack(final GameTestHelper helper) {
+        buildShellSized(helper, 2, 2, 4);
+        helper.setBlock(new BlockPos(1, 1, 1), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
+        helper.setBlock(new BlockPos(1, 1, 2), RsmcBlocks.PATTERN_STORAGE.get());
+        helper.setBlock(new BlockPos(1, 1, 3), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
+
+        final BlockPos controllerPos = controllerPos(helper);
+        if (controllerPos == null) {
+            helper.fail("the test shell did not place a Controller");
+            return;
+        }
+        // Long enough for the refresh to have built the node at the structure's real capacity, so
+        // the task is planted on the node a running crafter would actually have.
+        helper.runAfterDelay(60L, () -> {
+            if (!(helper.getBlockEntity(controllerPos)
+                instanceof ControllerBlockEntity controller)) {
+                helper.fail("no ControllerBlockEntity at " + controllerPos);
+                return;
+            }
+            final TaskSnapshot planted = plantedTask();
+            controller.node().addTask(new TaskImpl(planted));
+
+            final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            final CompoundTag saved = controller.saveWithFullMetadata(registries);
+            if (!saved.contains("tasks")) {
+                helper.fail("the Controller saved no tasks tag with a task running -- either"
+                    + " saveAdditional is not writing one, or TaskPersistence could not reach"
+                    + " Refined Storage's encoder (see the log for which)");
+                return;
+            }
+
+            final BlockPos absolute = helper.absolutePos(controllerPos);
+            final BlockState state = helper.getBlockState(controllerPos);
+            final BlockEntity reloaded = RsmcBlockEntities.CONTROLLER.get().create(absolute, state);
+            if (reloaded == null) {
+                helper.fail("could not build a second Controller block entity to load into");
+                return;
+            }
+            reloaded.loadWithComponents(saved, registries);
+            if (!(reloaded instanceof ControllerBlockEntity restored)) {
+                helper.fail("the Controller block entity type built a " + reloaded.getClass());
+                return;
+            }
+
+            final List<Task> tasks = restored.runningTasks();
+            if (tasks.size() != 1) {
+                helper.fail("saved 1 task and read back " + tasks.size());
+                return;
+            }
+            final Task task = tasks.getFirst();
+            if (!task.getId().equals(planted.id())) {
+                helper.fail("the task came back as " + task.getId() + ", not " + planted.id());
+                return;
+            }
+            if (!task.getResource().equals(planted.resource()) || task.getAmount() != 4L) {
+                helper.fail("the task came back making " + task.getAmount() + "x"
+                    + task.getResource() + ", not 4x " + planted.resource());
+                return;
+            }
+            if (!(task instanceof TaskImpl restoredImpl)) {
+                helper.fail("the restored task is a " + task.getClass() + ", which cannot be"
+                    + " saved again");
+                return;
+            }
+            final TaskSnapshot snapshot = restoredImpl.createSnapshot();
+            if (snapshot.internalStorage().get(new ItemResource(Items.WHEAT)) != 3L) {
+                helper.fail("the task's internal storage came back holding "
+                    + snapshot.internalStorage().get(new ItemResource(Items.WHEAT))
+                    + " wheat, not the 3 it had already extracted -- those are the player's items");
+                return;
+            }
+            if (snapshot.patterns().size() != 1 || snapshot.state() != TaskState.RUNNING) {
+                helper.fail("the task came back with " + snapshot.patterns().size()
+                    + " pattern(s) in state " + snapshot.state() + ", expected 1 and RUNNING");
+                return;
+            }
+            helper.succeed();
+        });
+    }
+
+    /**
+     * A job survives the structure growing under it.
+     *
+     * <h2>The second half of the same hole</h2>
+     *
+     * <p>{@code PatternProviderNetworkNode} fixes its pattern capacity at construction, so adding a
+     * Pattern Storage block means a new node -- and, because a container cannot be removed while
+     * its block entity still answers, a whole new block entity. That path was written when nothing
+     * on the Controller was worth keeping, and its comment said so.
+     *
+     * <p>Tasks made that false, and in a nastier way than the reload did: no reboot is involved, so
+     * a player extending a busy crafter would simply watch every job disappear. Fixing only the
+     * save would have left this, and it would have read as the same bug coming back.
+     *
+     * <p>The test asserts that the block entity really was replaced before asserting the task
+     * survived. Without that it would pass just as happily against a build where the resize never
+     * happened, which is the failure mode this whole file is careful about.
+     */
+    @GameTest(template = "empty8", timeoutTicks = 300)
+    public static void aRunningTaskSurvivesTheStructureGrowing(final GameTestHelper helper) {
+        buildShellSized(helper, 2, 2, 4);
+        helper.setBlock(new BlockPos(1, 1, 1), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
+        helper.setBlock(new BlockPos(1, 1, 2), RsmcBlocks.PATTERN_STORAGE.get());
+        helper.setBlock(new BlockPos(1, 1, 3), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
+
+        final BlockPos controllerPos = controllerPos(helper);
+        if (controllerPos == null) {
+            helper.fail("the test shell did not place a Controller");
+            return;
+        }
+        helper.runAfterDelay(60L, () -> {
+            if (!(helper.getBlockEntity(controllerPos)
+                instanceof ControllerBlockEntity before)) {
+                helper.fail("no ControllerBlockEntity at " + controllerPos);
+                return;
+            }
+            final TaskSnapshot planted = plantedTask();
+            before.node().addTask(new TaskImpl(planted));
+
+            // One more Pattern Storage block: 54 slots to 108, which is a capacity change and
+            // therefore a rebuilt node on a rebuilt block entity.
+            helper.setBlock(new BlockPos(1, 1, 1), RsmcBlocks.PATTERN_STORAGE.get());
+
+            helper.runAfterDelay(60L, () -> {
+                if (!(helper.getBlockEntity(controllerPos)
+                    instanceof ControllerBlockEntity after)) {
+                    helper.fail("no ControllerBlockEntity at " + controllerPos + " after the"
+                        + " structure grew");
+                    return;
+                }
+                if (after == before) {
+                    helper.fail("the block entity was never rebuilt, so this test proved nothing"
+                        + " about carrying tasks across a rebuild");
+                    return;
+                }
+                final List<Task> tasks = after.runningTasks();
+                if (tasks.size() != 1) {
+                    helper.fail("the structure grew by one Pattern Storage block and the running"
+                        + " job count went from 1 to " + tasks.size());
+                    return;
+                }
+                if (!tasks.getFirst().getId().equals(planted.id())) {
+                    helper.fail("a task survived, but not the one that was running: "
+                        + tasks.getFirst().getId() + " instead of " + planted.id());
+                    return;
+                }
+                helper.succeed();
+            });
+        });
+    }
+
+    /**
+     * A restored job is reported to the network <em>once</em>.
+     *
+     * <h2>The crash this pins</h2>
+     *
+     * <p>Wraith, 2026-09-16, ATM10(3): a 1000x lava lamp job was saved and restored correctly --
+     * back at 57.2% with its whole tree intact, which is 0.11.4 working -- and then opening the
+     * autocrafting monitor threw the player out of the world with
+     * {@code IllegalStateException: Duplicate key <task id>}.
+     * {@code AbstractAutocraftingMonitorContainerMenu} collects statuses into a map keyed by
+     * {@code TaskId}, and {@code AutocraftingNetworkComponentImpl} builds that list by flat-mapping
+     * {@code getTaskStatuses()} across <b>every provider</b>. Two providers holding the same task is
+     * two identical statuses, and the menu refuses to open.
+     *
+     * <h2>Why two providers</h2>
+     *
+     * <p>Refined Storage reaches the Controller through a capability that hands out a container
+     * wrapping <em>whatever {@code node} is at that moment</em>. On a chunk load a neighbouring
+     * cable's network rebuild can take that container while the node is still the empty starting one
+     * -- and {@code loadAdditional} has just put the restored task on exactly that node. The first
+     * refresh then builds the correctly-sized node and initialises a <b>second</b> container, so the
+     * task is on the network twice.
+     *
+     * <p>None of this was visible before 0.11.4. The starting node held no patterns and no tasks, so
+     * a stale provider contributed nothing to anything. Carrying a task onto the new node without
+     * the old one letting go is what turned an invisible spare into a crash.
+     *
+     * <p>The test simulates the load by hand -- save, drop the block entity, load into a fresh one,
+     * and let Refined Storage take the container <em>before</em> the first refresh, which is the
+     * ordering that matters. Calling {@code containerProvider().initialize(...)} directly is exactly
+     * what RS does through the capability, and it deliberately leaves {@code joinedNetwork} false,
+     * because RS taking a container is not something this block entity is told about. That desync is
+     * the bug.
+     */
+    @GameTest(template = "empty8", timeoutTicks = 400)
+    public static void aRestoredTaskIsReportedToTheNetworkOnce(final GameTestHelper helper) {
+        buildShell(helper, 1);
+        helper.setBlock(new BlockPos(2, 1, 1), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
+        helper.setBlock(new BlockPos(2, 1, 2), RsmcBlocks.PATTERN_STORAGE.get());
+
+        final BlockPos controllerPos = controllerPos(helper);
+        if (controllerPos == null) {
+            helper.fail("the test shell did not place a Controller");
+            return;
+        }
+        // A real network, because the whole question is what the network thinks it has.
+        final BlockPos cable = controllerPos.relative(Direction.WEST);
+        helper.setBlock(cable, rsBlock("cable"));
+        helper.setBlock(cable.relative(Direction.WEST), rsBlock("creative_controller"));
+
+        helper.runAfterDelay(60L, () -> {
+            if (!(helper.getBlockEntity(controllerPos)
+                instanceof ControllerBlockEntity controller)) {
+                helper.fail("no ControllerBlockEntity at " + controllerPos);
+                return;
+            }
+            final TaskSnapshot planted = plantedTask();
+            controller.node().addTask(new TaskImpl(planted));
+
+            final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            final CompoundTag saved = controller.saveWithFullMetadata(registries);
+            // As a world saved before 0.11.6 would be. With a saved size the Controller joins in
+            // clearRemoved and RS never gets to take a container around the starting node first --
+            // which is the scenario this test exists for, and which still happens to every
+            // Controller that loads without one.
+            saved.remove("capacity");
+
+            // The reload, by hand. Dropping the block entity under a block that still stands is
+            // deliberate and legal: it is exactly what requestRecreate does. It is NOT the source of
+            // RS's "The removed container should be present in the removed entries" error -- an
+            // earlier version of this comment claimed it was, and the test was rewritten to break
+            // and re-place the block instead, which sent it down an unform/reform path and hid the
+            // assertion behind a server crash. The real source was the orphaned container that
+            // ensureCapacity's flag check now closes.
+            //
+            // And not break-and-replace for a second reason: a structure that unforms and reforms
+            // joins through joinNetworkIfNeeded and resizes through requestRecreate, which is a
+            // different load path from the one the crash report took.
+            final BlockPos absolute = helper.absolutePos(controllerPos);
+            final BlockState state = helper.getBlockState(controllerPos);
+            helper.getLevel().removeBlockEntity(absolute);
+            final BlockEntity reloaded = RsmcBlockEntities.CONTROLLER.get().create(absolute, state);
+            if (!(reloaded instanceof ControllerBlockEntity restored)) {
+                helper.fail("could not build a second Controller block entity to load into");
+                return;
+            }
+            restored.loadWithComponents(saved, registries);
+            helper.getLevel().setBlockEntity(restored);
+            // Refined Storage, taking the container off the capability before we have refreshed --
+            // which is what NetworkBuilderImpl.mergeNetworksOfNodes does to every container a
+            // neighbouring cable's initialise discovers.
+            restored.containerProvider().initialize(helper.getLevel(), null);
+
+            helper.runAfterDelay(80L, () -> {
+                if (!(helper.getBlockEntity(controllerPos)
+                    instanceof ControllerBlockEntity after)) {
+                    helper.fail("no ControllerBlockEntity at " + controllerPos + " after the"
+                        + " simulated reload");
+                    return;
+                }
+                final Network network = after.node().getNetwork();
+                if (network == null) {
+                    helper.fail("the restored Controller never joined a network, so this test"
+                        + " cannot see what it is asserting");
+                    return;
+                }
+                final List<TaskStatus> statuses = network
+                    .getComponent(AutocraftingNetworkComponent.class)
+                    .getStatuses();
+                if (statuses.size() != 1) {
+                    helper.fail("the network reports " + statuses.size() + " statuses for 1"
+                        + " restored job. More than one is the Duplicate key crash: the"
+                        + " autocrafting monitor maps them by task id and refuses to open.");
+                    return;
+                }
+                if (!statuses.getFirst().info().id().equals(planted.id())) {
+                    helper.fail("the network reports a different job: "
+                        + statuses.getFirst().info().id() + " instead of " + planted.id());
+                    return;
+                }
+                helper.succeed();
+            });
+        });
+    }
+
+    /**
+     * A restored job catches its machine's output from the first tick after load.
+     *
+     * <h2>What this pins</h2>
+     *
+     * <p>Wraith, 2026-09-16, ATM10(3), rsmbac 0.11.5: a 1000x lava lamp job saved and restored
+     * across a quit, made all 1000 lamps, and then never finished. The plan asked for 63 furnace
+     * batches of 64 glass, 4,032 in all; 4,000 were used and the job held 30, so it had received
+     * 4,030. The last batch sat at 62 of 64 forever, and the missing 2 glass were loose in storage.
+     *
+     * <p>A job only catches an output that is inserted <em>while it is listening</em>
+     * ({@code TaskImpl.beforeInsert}, via the storage listener that {@code setNetwork} attaches).
+     * The rest is timing, all of it in Refined Storage's source:
+     *
+     * <ul>
+     *   <li>RS never joins a container straight away. {@code initializeNetworkNodeContainer} queues
+     *       the join with {@code ServerListener.queue}, and the queue drains on
+     *       {@code ServerTickEvent.Pre} -- the start of the next tick, before any block entity
+     *       ticks.</li>
+     *   <li>RS's and Cable Tiers' crafters queue their join in {@code clearRemoved}, as they load. So
+     *       they are on the network before the first block entity tick after load.</li>
+     *   <li>0.11.5's Controller queued nothing on load. Its first scan runs on its first block entity
+     *       tick, and only <em>then</em> queues a join, which drains a tick later.</li>
+     * </ul>
+     *
+     * <p>That leaves exactly one tick in which a neighbouring crafter is importing into storage and
+     * our job is not listening -- the tick in which a Cable Tiers crafter makes its first imports.
+     *
+     * <h2>How the test is timed</h2>
+     *
+     * <p>The reload happens inside a test callback. The output is inserted <b>one tick later</b>. By
+     * then a Controller that queued its join as it loaded has been drained onto the network at
+     * that tick's {@code Pre}; one that waits for its first scan cannot have been, whichever order
+     * the block entity and test phases run in within the tick. No power, so the node stays inactive
+     * and the planted job is never stepped -- this is about listening, not crafting.
+     */
+    @GameTest(template = "empty8", timeoutTicks = 400)
+    public static void aRestoredJobCatchesOutputOnTheFirstTickAfterLoad(
+        final GameTestHelper helper) {
+        buildShell(helper, 1);
+        helper.setBlock(new BlockPos(2, 1, 1), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
+        helper.setBlock(new BlockPos(2, 1, 2), RsmcBlocks.PATTERN_STORAGE.get());
+
+        final BlockPos controllerPos = controllerPos(helper);
+        if (controllerPos == null) {
+            helper.fail("the test shell did not place a Controller");
+            return;
+        }
+        // A cable, so there is a network that outlives the Controller being reloaded -- the thing a
+        // neighbouring crafter would be importing into.
+        final BlockPos cable = controllerPos.relative(Direction.WEST);
+        helper.setBlock(cable, rsBlock("cable"));
+
+        helper.runAfterDelay(60L, () -> {
+            if (!(helper.getBlockEntity(controllerPos)
+                instanceof ControllerBlockEntity controller)) {
+                helper.fail("no ControllerBlockEntity at " + controllerPos);
+                return;
+            }
+            final TaskSnapshot planted = jobWaitingForGlass();
+            controller.node().addTask(new TaskImpl(planted));
+
+            final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            final CompoundTag saved = controller.saveWithFullMetadata(registries);
+
+            final BlockPos absolute = helper.absolutePos(controllerPos);
+            final BlockState state = helper.getBlockState(controllerPos);
+            helper.getLevel().removeBlockEntity(absolute);
+            final BlockEntity reloaded = RsmcBlockEntities.CONTROLLER.get().create(absolute, state);
+            if (!(reloaded instanceof ControllerBlockEntity restored)) {
+                helper.fail("could not build a second Controller block entity to load into");
+                return;
+            }
+            restored.loadWithComponents(saved, registries);
+            // Calls clearRemoved, exactly as a chunk load does.
+            helper.getLevel().setBlockEntity(restored);
+
+            helper.runAfterDelay(1L, () -> {
+                final Network network = cableNetwork(helper, cable);
+                if (network == null) {
+                    helper.fail("the cable beside the Controller has no network, so there is"
+                        + " nothing to insert into");
+                    return;
+                }
+                final ItemResource glass = new ItemResource(Items.GLASS);
+                network.getComponent(StorageNetworkComponent.class)
+                    .insert(glass, 2L, Action.EXECUTE, Actor.EMPTY);
+
+                final long caught = restored.runningTasks().stream()
+                    .filter(TaskImpl.class::isInstance)
+                    .map(TaskImpl.class::cast)
+                    .mapToLong(task -> task.createSnapshot().internalStorage().get(glass))
+                    .sum();
+                if (caught != 2L) {
+                    helper.fail("one tick after load, 2 glass went into storage and the restored"
+                        + " job caught " + caught + ". Its node "
+                        + (restored.node().getNetwork() == null
+                            ? "had not joined a network yet" : "was on a network")
+                        + ". That is the lava lamp job that made all 1000 lamps and never"
+                        + " finished: the output landed before the job was listening.");
+                    return;
+                }
+                helper.succeed();
+            });
+        });
+    }
+
+    /**
+     * A structure that loads at its saved size still hands its patterns to the network.
+     *
+     * <p>The risk this guards is specific to 0.11.6. When the saved size matches the scan,
+     * {@code ensureCapacity} returns early -- and that early return skips the Controller's own
+     * {@code markAllDirty}, which is what queued every pattern for pushing on a normal load. They
+     * are still pushed because loading a Pattern Storage block queues every stored pattern itself,
+     * by two independent routes: RS's {@code ContainerUtil.read} restores each slot through
+     * {@code PatternInventory.setItem}, which fires the inventory listener; and the block's own
+     * {@code loadAdditional} calls {@code markAllDirty} regardless. That is code in another class,
+     * and in another mod, standing between a reload and "a crafter that silently has no patterns",
+     * so it is asserted rather than assumed.
+     *
+     * <p>Verified by switching the routes off. With only {@code markAllDirty} gone, this test still
+     * passed -- which is how the listener route was found, after a comment here had claimed the
+     * explicit call was the only one. With both gone it fails with "holds no patterns", and it was
+     * the only test in the suite that did: nothing else covers a runtime pattern insert being pushed
+     * through the listener either.
+     *
+     * <p>Both blocks are reloaded, because both are on a real chunk load: reloading only the
+     * Controller would leave the storage's slots already drained, and the test would fail for a
+     * reason no world can produce.
+     *
+     * <p>The test also checks the Controller was <em>not</em> rebuilt. A rebuild re-queues every
+     * pattern itself, so without that check this would pass just as happily on a cache miss and
+     * prove nothing about the path it is named for.
+     */
+    @GameTest(template = "empty8", timeoutTicks = 400)
+    public static void aStructureLoadedAtItsSavedSizeStillPushesItsPatterns(
+        final GameTestHelper helper) {
+        buildShell(helper);
+        helper.setBlock(new BlockPos(1, 1, 1), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
+        final BlockPos storagePos = new BlockPos(1, 1, 2);
+        helper.setBlock(storagePos, RsmcBlocks.PATTERN_STORAGE.get());
+        if (!(helper.getBlockEntity(storagePos) instanceof PatternStorageBlockEntity storage)) {
+            helper.fail("no pattern storage where one was placed");
+            return;
+        }
+        storage.patterns().setItem(0, craftingPattern());
+
+        helper.runAfterDelay(60L, () -> {
+            final BlockPos controllerPos = new BlockPos(0, 1, 1);
+            if (!(helper.getBlockEntity(controllerPos)
+                instanceof ControllerBlockEntity controller)) {
+                helper.fail("no Controller where buildShell puts one");
+                return;
+            }
+            if (!anyPattern(nodePatterns(controller))) {
+                helper.fail("the pattern was never pushed even before the reload, so this test"
+                    + " cannot say anything about the reload");
+                return;
+            }
+
+            final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            final CompoundTag savedStorage = storage.saveWithFullMetadata(registries);
+            final CompoundTag savedController = controller.saveWithFullMetadata(registries);
+            if (savedController.getInt("capacity") <= 0) {
+                helper.fail("a formed structure saved no capacity, so the reload below cannot take"
+                    + " the saved-size path this test is about");
+                return;
+            }
+
+            // Both blocks, storage first, as a chunk load would bring them back.
+            final BlockPos storageAbsolute = helper.absolutePos(storagePos);
+            final BlockState storageState = helper.getBlockState(storagePos);
+            helper.getLevel().removeBlockEntity(storageAbsolute);
+            final BlockEntity storageReloaded =
+                RsmcBlockEntities.PATTERN_STORAGE.get().create(storageAbsolute, storageState);
+            if (storageReloaded == null) {
+                helper.fail("could not build a second Pattern Storage block entity");
+                return;
+            }
+            storageReloaded.loadWithComponents(savedStorage, registries);
+            helper.getLevel().setBlockEntity(storageReloaded);
+
+            final BlockPos controllerAbsolute = helper.absolutePos(controllerPos);
+            final BlockState controllerState = helper.getBlockState(controllerPos);
+            helper.getLevel().removeBlockEntity(controllerAbsolute);
+            final BlockEntity controllerReloaded =
+                RsmcBlockEntities.CONTROLLER.get().create(controllerAbsolute, controllerState);
+            if (!(controllerReloaded instanceof ControllerBlockEntity restored)) {
+                helper.fail("could not build a second Controller block entity");
+                return;
+            }
+            restored.loadWithComponents(savedController, registries);
+            helper.getLevel().setBlockEntity(restored);
+
+            helper.runAfterDelay(60L, () -> {
+                if (helper.getBlockEntity(controllerPos) != restored) {
+                    helper.fail("the Controller was rebuilt after loading at its saved size, so"
+                        + " the saved size missed and this test proved nothing about a hit");
+                    return;
+                }
+                if (!anyPattern(nodePatterns(restored))) {
+                    helper.fail("the structure loaded at its saved size and its node holds no"
+                        + " patterns: the crafter would look fine and never craft anything");
+                    return;
+                }
+                helper.succeed();
+            });
+        });
+    }
+
+    private static boolean anyPattern(@Nullable final Object[] patterns) {
+        if (patterns == null) {
+            return false;
+        }
+        for (final Object pattern : patterns) {
+            if (pattern != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The network the cable at {@code pos} belongs to, or null if it has none. */
+    @Nullable
+    private static Network cableNetwork(final GameTestHelper helper, final BlockPos pos) {
+        final NetworkNodeContainerProvider provider = helper.getLevel().getCapability(
+            RefinedStorageNeoForgeApi.INSTANCE.getNetworkNodeContainerProviderCapability(),
+            helper.absolutePos(pos),
+            null);
+        if (provider == null) {
+            return null;
+        }
+        for (final InWorldNetworkNodeContainer container : provider.getContainers()) {
+            final Network network = container.getNode().getNetwork();
+            if (network != null) {
+                return network;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * A job that has sent 4 sand to a machine and is waiting for 4 glass back.
+     *
+     * <p>External, and <em>not</em> the root, because that is the only kind of pattern that catches
+     * an insert: {@code ExternalTaskPattern.beforeInsert} returns 0 for a root pattern, and
+     * {@code AbstractTaskPattern} returns 0 for an internal one. All four iterations are already
+     * sent ({@code iterationsToSendToSink} 0), so all four glass are claimable -- exactly the state
+     * of a furnace batch in flight across a save.
+     */
+    private static TaskSnapshot jobWaitingForGlass() {
+        final ItemResource sand = new ItemResource(Items.SAND);
+        final ItemResource glass = new ItemResource(Items.GLASS);
+        final Pattern smelting = new Pattern(UUID.randomUUID(), new PatternLayout(
+            List.of(new Ingredient(1, List.of(sand))),
+            List.of(new ResourceAmount(glass, 1)),
+            List.of(),
+            com.refinedmods.refinedstorage.api.autocrafting.PatternType.EXTERNAL));
+        final MutableResourceList expected = MutableResourceListImpl.create();
+        expected.add(glass, 4L);
+        return new TaskSnapshot(
+            TaskId.create(),
+            glass,
+            4L,
+            Actor.EMPTY,
+            false,
+            1234L,
+            Map.of(smelting, new TaskSnapshot.PatternSnapshot(false, smelting,
+                Map.of(0, Map.of(sand, 4L)),
+                null,
+                new TaskSnapshot.ExternalPatternSnapshot(
+                    expected, MutableResourceListImpl.create(), 4L, 0L, 0L, false, null, null))),
+            List.of(),
+            MutableResourceListImpl.create(),
+            MutableResourceListImpl.create(),
+            TaskState.RUNNING,
+            false);
+    }
+
+    /**
+     * A task shaped like a real one, without planning a real one.
+     *
+     * <p>Building a genuine task means a live network, a storage with ingredients in it, and RS's
+     * crafting calculator -- which would make these tests about RS's planner rather than about
+     * whether this mod saves what it is holding. What the encoder actually needs is exercised: a
+     * resource, a pattern with an ingredient and an output (so the pattern codec runs and not just
+     * the header), a non-empty internal storage, and a state that is not the default.
+     */
+    private static TaskSnapshot plantedTask() {
+        final ItemResource cake = new ItemResource(Items.CAKE);
+        final ItemResource wheat = new ItemResource(Items.WHEAT);
+        final Pattern pattern = new Pattern(UUID.randomUUID(), new PatternLayout(
+            List.of(new Ingredient(1, List.of(wheat))),
+            List.of(new ResourceAmount(cake, 1)),
+            List.of(),
+            com.refinedmods.refinedstorage.api.autocrafting.PatternType.INTERNAL));
+        final MutableResourceList internalStorage = MutableResourceListImpl.create();
+        internalStorage.add(wheat, 3L);
+        return new TaskSnapshot(
+            TaskId.create(),
+            cake,
+            4L,
+            Actor.EMPTY,
+            false,
+            1234L,
+            Map.of(pattern, new TaskSnapshot.PatternSnapshot(true, pattern,
+                Map.of(0, Map.of(wheat, 3L)),
+                new TaskSnapshot.InternalPatternSnapshot(4L, 4L),
+                null)),
+            List.of(),
+            MutableResourceListImpl.create(),
+            internalStorage,
+            TaskState.RUNNING,
+            false);
     }
 
     /** Runs the real detection against the real level, seeded at the structure's own corner. */
