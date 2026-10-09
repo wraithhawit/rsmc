@@ -5,6 +5,30 @@ exact build.
 
 `VERSIONS.txt` is the short form of this file — one or two lines per version. Both are maintained;
 this one carries the reasoning, that one is the index.
+## 0.11.7
+
+**`maxCraftingMillisPerTick` defaults to 5, down from 45.**
+
+The budget counts the structure's own crafting time, not whatever the tick has left over. The 45ms
+default assumed the rest of the world needed about 5ms a tick. A loaded modpack server needs far
+more, so a big structure running flat out added 45ms on top and pushed those ticks well past 50ms.
+
+Measured 2026-10-09 on a dedicated server built from ATM10(1)'s 8.1 jars and configs, one job at a
+time, a 16x16x16 of 2,743 64x CPUs and one Pattern Storage:
+
+| budget | oak log -> planks | 9 iron -> block | tick time while crafting |
+|---|---|---|---|
+| 45ms | ~119,000 crafts/tick | ~69,000 | 44-46ms |
+| 5ms | ~15,000 crafts/tick | ~8,100 | 6-8ms |
+
+For scale, on the same server and jobs, a maxed AE2 setup (7x7x7 Quantum Computer + 7x7x7 ExtendedAE
+Assembler Matrix) did 935 crafts/tick and a Cable Tiers Mega Autocrafter with four speed upgrades
+did 320. 5ms is still about 16x the first and 47x the second.
+
+**Existing worlds keep their value.** NeoForge writes the config file on first launch, so anyone
+who already has `config/rsmbac-common.toml` keeps whatever is in it (45 for every install before
+this one). Edit the file to move to 5.
+
 
 ## 0.11.6
 

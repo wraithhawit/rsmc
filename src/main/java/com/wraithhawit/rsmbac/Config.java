@@ -22,21 +22,22 @@ public final class Config {
             "the world gets those same 6 ticks. The crafting is real work you asked for -- it is",
             "just all taken at once.",
             "",
-            "WHAT IT COSTS. Almost nothing. Ticks currently run back to back and the crafter fills",
-            "them, so it already gets ~100% of wall-clock time. Under a 45ms budget it gets",
-            "45/50ths of it instead: roughly a tenth less crafting per second, for four times the",
-            "tick rate. A 100k craft goes from about 34 seconds to about 37, and the world runs",
-            "normally while it happens.",
+            "WHY 5. The budget is the structure's own time, not whatever the tick has left. A busy",
+            "server already spends tens of milliseconds a tick on everything else, so a 45ms budget",
+            "(the default until 0.11.7) pushed those ticks well past 50ms. Measured 2026-10-09 on a",
+            "16x16x16 of 64x CPUs: 45ms gave ~119,000 crafts/tick, 5ms gives ~15,000 (planks) or",
+            "~8,000 (iron blocks, nine inputs) -- still about 16x a maxed AE2 Assembler Matrix and",
+            "47x a Cable Tiers Mega Autocrafter, for a ninth of the tick.",
             "",
-            "NOTHING HAPPENS WHEN NOTHING IS WRONG. While ticks fit inside the budget the allowance",
-            "climbs back to the structure's full rate and stays there, so a small structure, an idle",
-            "one, or a big one on a server with headroom is completely unaffected. Only a structure",
-            "that is currently overrunning gets throttled, and only while it does.",
+            "NOTHING HAPPENS WHEN NOTHING IS WRONG. While its crafting fits inside the budget the",
+            "allowance climbs back to the structure's full rate and stays there, so a small or idle",
+            "structure is completely unaffected. Only a structure that is currently overrunning gets",
+            "throttled, and only while it does.",
             "",
             "Raise it to favour crafting speed, lower it to favour TPS. 50 is a whole tick and",
-            "therefore no real limit; below about 10 the structure will crawl."
+            "therefore no real limit."
         )
-        .defineInRange("maxCraftingMillisPerTick", 45, 0, 50);
+        .defineInRange("maxCraftingMillisPerTick", 5, 0, 50);
 
     public static final ModConfigSpec.IntValue MAX_PATTERN_PUSH_MICROS_PER_TICK = BUILDER
         .comment(
@@ -78,7 +79,7 @@ public final class Config {
         .defineInRange("maxStructureEdge", MultiblockShape.MAX_EDGE, 4, MultiblockShape.MAX_EDGE);
 
     /** Cached: read every tick, on the only hot path in the mod. */
-    public static volatile int maxCraftingMillisPerTick = 45;
+    public static volatile int maxCraftingMillisPerTick = 5;
 
     /** Cached for the same reason: the pattern drain is also attempted every tick. */
     public static volatile int maxPatternPushMicrosPerTick = 2000;

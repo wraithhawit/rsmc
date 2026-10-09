@@ -8,6 +8,12 @@ gets an entry in each.
 The rule is adopted from rstweaks, where it was learned the hard way: versions 0.2.18
 through 0.2.46 of that mod were never written down and the detail is unrecoverable.
 
+0.11.7
+------
+  CRAFTING BUDGET DEFAULTS TO 5MS (was 45) - the budget is the structure's own time, and 45ms on top
+  of a busy server's tick lagged it. A 16^3 of 64x CPUs measured ~15k crafts/tick at 5ms (planks;
+  ~8k for 9-input iron blocks) vs ~119k at 45ms. Existing config files keep their value.
+
 0.11.6
 ------
   RESTORED JOBS LISTEN FROM THE FIRST TICK - the Controller saves the size its node was built at and

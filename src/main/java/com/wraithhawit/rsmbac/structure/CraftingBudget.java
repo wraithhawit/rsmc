@@ -10,12 +10,16 @@ package com.wraithhawit.rsmbac.structure;
  * runs at about 6 TPS, and every mob, machine and chunk in the world gets those same 6 ticks. The
  * crafting is not wasted — it is real work the player asked for — but it is all taken at once.
  *
- * <h2>Why spreading costs almost nothing</h2>
+ * <h2>What spreading costs</h2>
  *
  * <p>The crafter currently gets ~100% of wall-clock time, because ticks run back to back and it
- * fills them. Under a budget it gets {@code target / 50ms} of wall-clock instead. With a 45ms
- * target and a world needing ~5ms a tick, that is 90% — <b>roughly a tenth less crafting for four
- * times the tick rate</b>.
+ * fills them. Under a budget it gets {@code target / 50ms} of wall-clock instead.
+ *
+ * <p>The target is the structure's own time, not what the tick has left, so it has to leave room
+ * for a world that is itself busy. Until 0.11.7 it was 45ms, which assumed the world needed ~5ms a
+ * tick; a loaded modpack server needs far more, and 45ms of crafting on top pushed its ticks well
+ * past 50ms. The default is now 5ms. Measured 2026-10-09 on a 16x16x16 of 64x CPUs: ~15,000 crafts
+ * a tick (one-input recipe) or ~8,000 (nine inputs), against ~119,000 at 45ms.
  *
  * <p>This is what AE2's addons do structurally rather than by policy. ExtendedAE's Assembler Matrix
  * gives each crafter block a fixed set of threads on a cooldown, so its per-tick cost is
