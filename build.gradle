@@ -32,6 +32,13 @@ tasks.register('shapeCheck', JavaExec) {
     mainClass = 'com.wraithhawit.rsmbac.test.HeadlessShapeCheck'
 }
 
+tasks.register('wirelessCheck', JavaExec) {
+    group = 'verification'
+    description = 'Runs the Wireless Autocrafting Card split modes against stand-in blocks, headlessly.'
+    classpath = sourceSets.main.runtimeClasspath + sourceSets.main.compileClasspath
+    mainClass = 'com.wraithhawit.rsmbac.test.HeadlessWirelessCheck'
+}
+
 tasks.register('recipeCheck', JavaExec) {
     group = 'verification'
     description = 'Proves every block is craftable and every ingredient really exists.'
@@ -87,7 +94,7 @@ tasks.register('taskPersistenceCheck', JavaExec) {
 }
 
 tasks.named('check').configure {
-    dependsOn 'shapeCheck', 'assetCheck', 'refreshCheck', 'recipeCheck', 'joinGraceCheck',
+    dependsOn 'shapeCheck', 'wirelessCheck', 'assetCheck', 'refreshCheck', 'recipeCheck', 'joinGraceCheck',
         'budgetCheck', 'taskPersistenceCheck'
 }
 

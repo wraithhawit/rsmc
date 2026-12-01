@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [" R ", "AUA", " R "],
+  "key": {
+    "R": {"item": "refinedstorage:range_upgrade"},
+    "A": {"item": "refinedstorage:advanced_processor"},
+    "U": {"item": "refinedstorage:upgrade"}
+  },
+  "result": {"id": "rsmbac:wireless_card", "count": 1}
+}

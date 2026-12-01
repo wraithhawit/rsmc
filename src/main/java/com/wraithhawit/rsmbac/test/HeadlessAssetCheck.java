@@ -29,6 +29,9 @@ public final class HeadlessAssetCheck {
     private static int checks;
     private static int failures;
 
+    /** Items that are not blocks. Kept in step with RsmcItems by hand; there is one. */
+    static final java.util.List<String> ITEMS = java.util.List.of("wireless_card");
+
     private HeadlessAssetCheck() {
     }
 
@@ -58,6 +61,12 @@ public final class HeadlessAssetCheck {
                 "\"rsmbac:" + block + "\"");
         }
         translated("itemGroup", lang, "itemGroup.rsmbac");
+        for (final String item : ITEMS) {
+            exists("item model", RESOURCES.resolve("assets/rsmbac/models/item/" + item + ".json"));
+            exists("item texture", RESOURCES.resolve("assets/rsmbac/textures/item/" + item + ".png"));
+            translated(item, lang, "item.rsmbac." + item);
+        }
+        cardKeysTranslated(lang);
 
         // The Controller has one face per screen state and a model for each. textureOf() only
         // names the unformed one, so without this the other two could be deleted or renamed and
@@ -69,6 +78,7 @@ public final class HeadlessAssetCheck {
         controllerModels();
         texturesResolve("assets/rsmbac/models/block");
         texturesResolve("assets/rsmbac/athena");
+        texturesResolve("assets/rsmbac/models/item");
         specularMaps();
         screenGlows();
         framedInTheWall();
@@ -133,7 +143,7 @@ public final class HeadlessAssetCheck {
     }
 
     private static final java.util.regex.Pattern TEXTURE_REF =
-        java.util.regex.Pattern.compile("\"rsmbac:(block/[a-z0-9_/]+)\"");
+        java.util.regex.Pattern.compile("\"rsmbac:((?:block|item)/[a-z0-9_/]+)\"");
     private static final java.util.regex.Pattern PARENT_KEY =
         java.util.regex.Pattern.compile("\"parent\"\\s*:\\s*$");
 
@@ -247,6 +257,26 @@ public final class HeadlessAssetCheck {
         } catch (final IOException e) {
             failures++;
             System.out.println("FAILED " + what + ": could not read " + path + " -- " + e);
+        }
+    }
+
+    /**
+     * Every translation key the Wireless Autocrafting Card's code names, including the per-mode and
+     * per-side ones it builds from enum names. An untranslated key shows the raw key in game.
+     */
+    private static void cardKeysTranslated(final String lang) throws IOException {
+        final String source = Files.readString(Path.of("src/main/java/com/wraithhawit/rsmbac/wireless/WirelessCardItem.java"));
+        final java.util.regex.Matcher m =
+            java.util.regex.Pattern.compile("\"(item\\.rsmbac\\.wireless_card\\.[a-z_.]+[a-z_])\"").matcher(source);
+        while (m.find()) {
+            translated("card text", lang, m.group(1));
+        }
+        for (final com.wraithhawit.rsmbac.wireless.DistributionMode mode
+            : com.wraithhawit.rsmbac.wireless.DistributionMode.values()) {
+            translated("card mode", lang, "item.rsmbac.wireless_card.mode." + mode.id());
+        }
+        for (final String side : new String[] {"down", "up", "north", "south", "west", "east"}) {
+            translated("card side", lang, "item.rsmbac.wireless_card.side." + side);
         }
     }
 

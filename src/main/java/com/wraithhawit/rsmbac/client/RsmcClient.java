@@ -26,6 +26,7 @@ public final class RsmcClient {
     public static void setup(final FMLClientSetupEvent event) {
         event.enqueueWork(StructureHighlight::install);
         NeoForge.EVENT_BUS.addListener(RenderLevelStageEvent.class, StructureHighlight::render);
+        NeoForge.EVENT_BUS.addListener(RenderLevelStageEvent.class, WirelessCardHighlight::render);
         NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, e -> StructureHighlight.tick());
     }
 }

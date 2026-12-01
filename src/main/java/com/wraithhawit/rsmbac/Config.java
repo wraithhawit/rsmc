@@ -78,6 +78,15 @@ public final class Config {
         )
         .defineInRange("maxStructureEdge", MultiblockShape.MAX_EDGE, 4, MultiblockShape.MAX_EDGE);
 
+    public static final ModConfigSpec.IntValue WIRELESS_CARD_RANGE = BUILDER
+        .comment(
+            "How far, in blocks, a Wireless Autocrafting Card reaches from the autocrafter it is in.",
+            "Measured as a straight line from the autocrafter to each linked block, same dimension",
+            "only. A craft whose card links a block further away than this waits instead of",
+            "pushing, and says why in the log."
+        )
+        .defineInRange("wirelessCardRange", 16, 1, 256);
+
     /** Cached: read every tick, on the only hot path in the mod. */
     public static volatile int maxCraftingMillisPerTick = 5;
 
@@ -86,6 +95,9 @@ public final class Config {
 
     /** Cached so every structure scan does not go through the config map. */
     public static volatile int maxStructureEdge = MultiblockShape.MAX_EDGE;
+
+    /** Cached: read on every wireless card push. */
+    public static volatile int wirelessCardRange = 16;
 
     public static final ModConfigSpec SPEC = BUILDER.build();
 
@@ -106,6 +118,7 @@ public final class Config {
         maxCraftingMillisPerTick = MAX_CRAFTING_MILLIS_PER_TICK.get();
         maxPatternPushMicrosPerTick = MAX_PATTERN_PUSH_MICROS_PER_TICK.get();
         setMaxStructureEdge(MAX_STRUCTURE_EDGE.get());
+        wirelessCardRange = WIRELESS_CARD_RANGE.get();
     }
 
     /** Public so a gametest can drive the same path a config edit takes. */

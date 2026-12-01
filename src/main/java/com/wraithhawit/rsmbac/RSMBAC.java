@@ -10,11 +10,19 @@ import com.wraithhawit.rsmbac.content.RsmcCreativeTab;
 import com.wraithhawit.rsmbac.content.RsmcMenus;
 import com.wraithhawit.rsmbac.content.RsmcItems;
 import com.wraithhawit.rsmbac.test.StructureGameTests;
+import com.wraithhawit.rsmbac.test.WirelessCardGameTests;
 
 import com.wraithhawit.rsmbac.network.RsmcPayloads;
+import com.wraithhawit.rsmbac.wireless.WirelessCardComponents;
+import com.wraithhawit.rsmbac.wireless.WirelessDeliveries;
+import com.wraithhawit.rsmbac.wireless.WirelessCardSinkFactory;
+
+import com.refinedmods.refinedstorage.common.api.RefinedStorageApi;
+import com.refinedmods.refinedstorage.common.upgrade.UpgradeDestinations;
 
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
+import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
@@ -84,6 +92,7 @@ public class RSMBAC {
         // class loads when it is first referenced.
         RsmcBlocks.BLOCKS.register(modEventBus);
         RsmcItems.ITEMS.register(modEventBus);
+        WirelessCardComponents.COMPONENTS.register(modEventBus);
         RsmcBlockEntities.BLOCK_ENTITIES.register(modEventBus);
         RsmcMenus.MENUS.register(modEventBus);
         RsmcCreativeTab.TABS.register(modEventBus);
@@ -91,13 +100,31 @@ public class RSMBAC {
             modEventBus.addListener(RegisterMenuScreensEvent.class, RsmcClient::registerScreens);
             modEventBus.addListener(FMLClientSetupEvent.class, RsmcClient::setup);
         }
+        modEventBus.addListener(FMLCommonSetupEvent.class, event -> event.enqueueWork(RSMBAC::registerWirelessCard));
         NeoForge.EVENT_BUS.register(StructureInfoCommand.class);
+        NeoForge.EVENT_BUS.addListener(WirelessDeliveries::onLevelTick);
         // Only fires when -Dneoforge.enabledGameTestNamespaces includes this mod, which the
         // runGameTestServer run configuration sets.
         modEventBus.addListener(RegisterCapabilitiesEvent.class, RsmcCapabilities::register);
         modEventBus.addListener(RegisterPayloadHandlersEvent.class, RsmcPayloads::register);
         modEventBus.addListener(RegisterGameTestsEvent.class,
-            event -> event.register(StructureGameTests.class));
+            event -> {
+                event.register(StructureGameTests.class);
+                event.register(WirelessCardGameTests.class);
+            });
         LOGGER.info("[rsmbac] v{} loaded", version);
+    }
+
+    /**
+     * Hooks the Wireless Autocrafting Card into Refined Storage through its public API: the card is
+     * an autocrafter upgrade (one per autocrafter; Cable Tiers' tiered autocrafters use the same
+     * upgrade destination, so they take it too), and its sink factory joins RS's composite one.
+     * Common setup runs before any world loads, so no autocrafter has built its sink yet.
+     */
+    private static void registerWirelessCard() {
+        RefinedStorageApi.INSTANCE.getUpgradeRegistry()
+            .forDestination(UpgradeDestinations.AUTOCRAFTER)
+            .add(RsmcItems.WIRELESS_CARD.get(), 1);
+        RefinedStorageApi.INSTANCE.addPatternProviderExternalPatternSinkFactory(new WirelessCardSinkFactory());
     }
 }

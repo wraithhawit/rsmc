@@ -5,6 +5,140 @@ exact build.
 
 `VERSIONS.txt` is the short form of this file — one or two lines per version. Both are maintained;
 this one carries the reasoning, that one is the index.
+## 0.12.6
+
+**GT circuits through the card.** gttweaks sets a pattern's GregTech circuit on the block an autocrafter
+faces; a carded autocrafter faces air, so a carded EBF got its dust but never its circuit and could not
+run (found in game 2026-12-01: silicon dust in the bus, circuit slot empty). New
+`WirelessCardApi.addDeliveryListener(BiConsumer<ServerLevel, BlockPos>)`: each delivery tells listeners
+which linked blocks the push actually gave items (inside RS's push, after inserting; not for a simulate;
+not for round-robin links that got nothing, so machines running another pattern keep their circuit).
+gttweaks 0.30.4 listens and sets the circuit there. Also `WirelessCardApi.hasCard(BlockEntity)`, which
+rsapg 0.2.1 uses to keep fluid-input patterns out of carded autocrafters (the card sends items only).
+Tests: gametests for the listener (batch round robin reports A then B, a simulate reports nothing) and
+hasCard.
+
+## 0.12.5
+
+**Link 1 is the machine.** The autocrafter is now named after the card's first link, and rsapg places
+that machine's patterns in it (both through rstweaks 0.22.22, which reports link 1 as the autocrafter's
+connected machine via the new `WirelessCardApi.machine(BlockEntity)`; rsmbac itself still has no
+mixins). A block with no item inventory on any side, such as a GT or MI multiblock controller, can be
+linked first and is then **name-only**: it names the machine and is never sent anything, so an EBF is
+"controller, then its input buses, Fill in link order". The role is fixed when linking, so a fusion core
+that later breaks still makes the craft wait rather than being skipped. A block without an inventory
+anywhere but link 1 is refused when linking, and so is a block clicked on a side without an inventory
+when another side has one. The list, tooltip and highlight mark the machine (name-only: magenta, no
+face box, labelled "machine"). The API never reports another autocrafter, so RS's chaining is untouched.
+Tests: 55 headless; gametests for a name-only link 1 (gets nothing, the chest after it gets the step,
+the API reports it, the flag survives a save) and for no card = no machine.
+
+## 0.12.4
+
+**"Input N to block N" is now "Pattern slot N to block N".** It follows the encoded pattern: the Nth
+filled slot goes, whole, to linked block N. So the dirt seed goes base, dirt, inferium, dirt,
+inferium... to pedestals 1..9, and the chaotic injector's 4 diamonds, in 4 slots, go to 4 injectors.
+RS hands a sink merged inputs and does not say which pattern a step is from, so the card finds the
+pattern itself: every processing pattern in the carded autocrafter and the autocrafters chained into
+it is tried, and the one whose filled slots the step exactly uses (encoded item first, then its allowed
+alternatives, a slot may take a mix) gives the order. No match, or two patterns with the same inputs in
+different orders: refused and logged, nothing sent. Same mode id, so existing cards switch over.
+Headless: dirt seed, chaotic injector, alternatives, mixed slots, mismatches (52 checks). Gametests:
+a real encoded pattern in a real autocrafter delivers diamond/iron/diamond/gold to four chests in slot
+order; a step without its pattern is refused.
+
+`StructureGameTests.aRestoredTaskIsReportedToTheNetworkOnce` is flaky (failed 3 of 4 runs today, also
+with the new tests disabled): RS sometimes steps the test's synthetic cake task inside the 80-tick
+window, `InternalTaskPattern` throws on it and the task is removed. Not caused by the card; the other
+47 pass.
+
+**The card says why a split mode refused a step.** Testing fusion in area D with the Chaotic Crafting
+Injector recipe failed in both one-item-per-block and input-N-to-block-N with only RS's generic
+"Machine doesn't accept resource": the recipe is 10 items for 9 links, and input-per-block got the 4
+diamonds as ONE input of 4 for a one-item injector. Neither reached the log, because mode refusals
+were silent on purpose (a full injector between crafts is normal). Now a refusal logs once when it
+can never succeed as set up: more items (one per block) or distinct inputs (input per block) than
+links, or every linked block empty and the step still does not fit. The line lists the step's inputs
+as RS merges them. A refusal while a linked block still holds something stays silent.
+
+## 0.12.3
+
+**New split mode: One batch per block (round robin).** Each step goes whole into one linked block,
+the next step into the next block, cycling round. A block that cannot take the whole step is skipped
+for that step; the step waits only when no linked block can. Speed-upgraded multi-step ticks cycle
+the same way. The position is kept in memory per autocrafter (restarts at link 1 after a reload).
+Asked for by the user on 2026-11-29: what they had in mind for "one per block"; One item per block stays,
+since fusion/infusion need one step spread across blocks. Tests: 9 more headless checks, 1 gametest.
+
+## 0.12.2
+
+**Fix: with Cable Tiers installed, the card refused every pattern** ("Machine doesn't accept
+resource"; log: "holds Cable Tiers sided-input patterns"). Cable Tiers' pattern grid stamps an
+EMPTY `cabletiers:sided_input_pattern_state` on every processing pattern, and 0.12.0 refused on the
+component's mere presence. Cable Tiers only takes its split-into-single-inputs path when a pattern's
+assigned sided resources add up to exactly the step's inputs, so the card now checks exactly that
+(read reflectively, no compile dependency). Found on the test server 2026-11-29.
+
+## 0.12.1
+
+**Holding a Wireless Autocrafting Card shows what it links.** Every linked block gets an outline
+(link 1 gold, the rest cyan), a small box on the face items go into, and its link number floating
+above it; all drawn through walls, only in the card's dimension. Client-side, from the card's synced
+data component, so no packets. Asked for while testing on the server 2026-11-29.
+
+## 0.12.0
+
+**New item: Wireless Autocrafting Card.** An autocrafter upgrade (one per autocrafter, RS's own and
+Cable Tiers' tiered ones) that sends each processing step's item inputs to up to 16 linked blocks
+instead of the block the autocrafter faces. Made for Draconic Evolution fusion crafting (core +
+injectors) and Mystical Agriculture infusion (altar + pedestals). Like Modular Routers' distributor.
+
+- Sneak + use a block: link it (the clicked face is where items go in), or unlink it. Sneak + use
+  air: cycle the split mode. Use air: list the links. One dimension per card; range 16 blocks
+  (`wirelessCardRange` in the common config).
+- Split modes: **Fill in link order**, **One item per block** (item k to link k; the fusion and
+  infusion mode: link the core/altar first, catalyst first in the pattern), **Input N to block N**.
+  RS merges equal items from different pattern slots into one input before any sink sees them.
+- **No mixin.** RS's public sink-factory API: the card's sink joins RS's composite sink for every
+  autocrafter and stays inert unless that autocrafter holds a card.
+
+How it avoids losing or duplicating items (from Astra's design review, consult 2026-11-29):
+
+- Everything that can refuse is checked during RS's SIMULATE call: the autocrafter faces an
+  inventory (both sinks would get the items), a non-item input (would vanish into the faced block),
+  any link missing/out of range/unloaded/without an inventory, another autocrafter facing the same
+  block (Cable Tiers asks for sinks on all six sides of the faced block, so the calls cannot be told
+  apart), two cards in one autocrafter.
+- EXECUTE never refuses (RS cannot refund a refused execute). It inserts exactly the plan the
+  simulate made. Anything a block takes less of than simulated goes to a world-saved retry queue
+  (`WirelessDeliveries`), pinned to that block and side, retried every second; after a minute with
+  no inventory there it is dropped at the block, never voided.
+- "Lock until connected machine is empty" counts every linked block plus owed deliveries.
+
+After Astra's code review (same day):
+
+- Cable Tiers splits a step into one call per input once ANY pattern in the autocrafter carries its
+  sided-input component (even for a plain pattern with matching totals), which would restart "item k"
+  / "input N" at link 1 for each input. The card now refuses while the autocrafter holds such a
+  pattern (detected by component id `cabletiers:sided_input_pattern_state`, no compile dependency).
+- EXECUTE delivers the plan its SIMULATE accepted even if the card or links changed in between.
+- The plan records the exact slot per allocation; two links exposing the same handler share one
+  slot ledger.
+- Only autocrafters count as "another autocrafter facing the same block" (an importer did too).
+- The card takes part for every resource type, so a fluid-only step is refused while a card is in.
+- Recovery drops spawn their own item entity and keep owing whatever a cancelled spawn left.
+- One link per block position, enforced in the data itself; sneak-use in another dimension can no
+  longer unlink a same-coordinates block. Craft the card alone to clear it. Tooltip no longer shows
+  the range (the config is per side).
+
+Not supported with a card: Cable Tiers sided-input patterns, fluids/chemicals. Placeholder texture.
+Known: the lock-until-empty check reads every slot of every link each tick (fine for 16 machines,
+heavy for 16 chests); the one-minute give-up clock restarts on reload.
+
+Tests: `wirelessCheck` (32 headless checks of the three modes, including a 64-limit injector) and 14
+gametests through RS's real autocrafter and composite sink (no Cable Tiers in the test runtime, so
+the sided-input refusal is untested).
+
 ## 0.11.7
 
 **`maxCraftingMillisPerTick` defaults to 5, down from 45.**

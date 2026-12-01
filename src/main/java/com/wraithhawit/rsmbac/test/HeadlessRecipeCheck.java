@@ -57,7 +57,9 @@ public final class HeadlessRecipeCheck {
 
     public static void main(final String[] args) throws IOException {
         final Set<String> refinedStorageItems = readRefinedStorageItems();
-        for (final String block : BlockNames.all()) {
+        final List<String> craftable = new ArrayList<>(BlockNames.all());
+        craftable.addAll(HeadlessAssetCheck.ITEMS);
+        for (final String block : craftable) {
             final Path recipe = RECIPES.resolve(block + ".json");
             if (!expect("recipe exists for " + block, Files.exists(recipe))) {
                 continue;
@@ -87,7 +89,7 @@ public final class HeadlessRecipeCheck {
             final String id = namespace + ":" + path;
             switch (namespace) {
                 case "rsmbac" -> expect(block + " references " + id,
-                    BlockNames.all().contains(path));
+                    BlockNames.all().contains(path) || HeadlessAssetCheck.ITEMS.contains(path));
                 case "refinedstorage" -> {
                     if (refinedStorageItems.isEmpty()) {
                         ++skipped;
@@ -119,7 +121,12 @@ public final class HeadlessRecipeCheck {
         }
         for (final Path recipe : files) {
             final String name = recipe.getFileName().toString().replace(".json", "");
-            expect("recipe " + name + " belongs to a real block", BlockNames.all().contains(name));
+            // "<item>_clear" is the card's craft-alone-to-reset recipe; its ingredient is checked too.
+            final String owner = name.endsWith("_clear") ? name.substring(0, name.length() - "_clear".length()) : name;
+            if (expect("recipe " + name + " belongs to a real block or item",
+                BlockNames.all().contains(owner) || HeadlessAssetCheck.ITEMS.contains(owner)) && !owner.equals(name)) {
+                checkIngredients(name, Files.readString(recipe, StandardCharsets.UTF_8), readRefinedStorageItems());
+            }
         }
     }
 

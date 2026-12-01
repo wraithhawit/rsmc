@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import com.wraithhawit.rsmbac.RSMBAC;
+import com.wraithhawit.rsmbac.wireless.WirelessCardItem;
 
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
@@ -13,7 +14,7 @@ import net.neoforged.neoforge.registries.DeferredItem;
 import net.neoforged.neoforge.registries.DeferredRegister;
 
 /**
- * The block items. rsmbac adds no items of its own -- everything it registers is something you place.
+ * The block items, plus the one item that is not a block: the Wireless Autocrafting Card.
  */
 public final class RsmcItems {
     public static final DeferredRegister.Items ITEMS = DeferredRegister.createItems(RSMBAC.MODID);
@@ -32,6 +33,9 @@ public final class RsmcItems {
                 () -> new BlockItem(block.get(), new Item.Properties())));
         }
     }
+
+    public static final DeferredItem<WirelessCardItem> WIRELESS_CARD =
+        ITEMS.registerItem("wireless_card", WirelessCardItem::new);
 
     private RsmcItems() {
     }

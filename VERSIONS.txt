@@ -8,6 +8,46 @@ gets an entry in each.
 The rule is adopted from rstweaks, where it was learned the hard way: versions 0.2.18
 through 0.2.46 of that mod were never written down and the detail is unrecoverable.
 
+0.12.6
+------
+  DELIVERY LISTENER - WirelessCardApi.addDeliveryListener reports the linked blocks each push fed, so
+  gttweaks 0.30.4 sets GT circuits through the card; hasCard(BlockEntity) for rsapg 0.2.1 (no fluids).
+
+0.12.5
+------
+  LINK 1 = THE MACHINE - name-only link 1 for blocks without an inventory (multiblock controllers);
+  WirelessCardApi.machine for rstweaks 0.22.22 (autocrafter name) and rsapg (pattern placement).
+
+0.12.4
+------
+  PATTERN SLOT N TO BLOCK N - input-per-block now follows the encoded pattern's filled slots (read from
+  the autocrafter or its chain), not RS's merged inputs. 4 diamonds in 4 slots -> 4 injectors.
+  CARD SAYS WHY A MODE REFUSED - a step that can never fit (more items/inputs than links, or empty
+  links that still refuse it) logs once, listing the inputs as RS merges them.
+
+0.12.3
+------
+  ONE BATCH PER BLOCK (ROUND ROBIN) - new card mode: each step whole into the next linked block that
+  can take it, cycling. 46/46 gametests.
+
+0.12.2
+------
+  FIX: CARD REFUSED EVERY PATTERN WITH CABLE TIERS - its pattern grid puts an empty sided-input state
+  on all processing patterns; the card now refuses only when a pattern's sided assignments match the
+  step's inputs, like Cable Tiers itself.
+
+0.12.1
+------
+  CARD LINK HIGHLIGHT - holding a Wireless Autocrafting Card outlines its linked blocks (link 1 gold,
+  rest cyan), marks the input face and numbers them, through walls. NOT yet seen in game.
+
+0.12.0
+------
+  WIRELESS AUTOCRAFTING CARD - autocrafter upgrade sending each processing step's items to up to 16
+  linked blocks (fusion core + injectors, infusion altar + pedestals). Three split modes, 16-block
+  range, no mixin (RS sink-factory API). Refusals happen at simulate; execute follows the simulated
+  plan, short inserts go to a saved retry queue. NOT yet seen in game.
+
 0.11.7
 ------
   CRAFTING BUDGET DEFAULTS TO 5MS (was 45) - the budget is the structure's own time, and 45ms on top

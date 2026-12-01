@@ -34,8 +34,10 @@ public final class RsmcCreativeTab {
             .title(Component.translatable("itemGroup." + RSMBAC.MODID))
             .icon(() -> new ItemStack(RsmcBlocks.FRAME.get()))
             .withTabsAfter(RefinedStorageApi.INSTANCE.getCreativeModeTabId())
-            .displayItems((parameters, output) ->
-                RsmcItems.BLOCK_ITEMS.forEach(item -> output.accept(item.get())))
+            .displayItems((parameters, output) -> {
+                RsmcItems.BLOCK_ITEMS.forEach(item -> output.accept(item.get()));
+                output.accept(RsmcItems.WIRELESS_CARD.get());
+            })
             .build());
 
     private RsmcCreativeTab() {
