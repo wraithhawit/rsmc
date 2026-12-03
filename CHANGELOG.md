@@ -5,6 +5,21 @@ exact build.
 
 `VERSIONS.txt` is the short form of this file — one or two lines per version. Both are maintained;
 this one carries the reasoning, that one is the index.
+## 0.12.10
+
+**Hidden sub-patterns no longer halve the budget.** 0.12.9 priced a step as all visit time over the
+iterations that landed in storage. A sub-pattern whose output stays inside the task (planks on the way to
+buttons) does real work that never lands, so its time was charged to the root's output: on a 2-level
+chain (oak log -> planks -> 2M buttons, 2026-12-03) a step looked 2.2x dearer than it was and the
+structure used about half its budget, 130k crafts/s at 5ms against 0.12.8's 220k. The price now comes
+from the visits whose output landed, their time over their iterations; a visit nothing landed from is
+left out either way (idle loops cannot make work look cheap, hidden sub-patterns cannot make it look
+dear). Nothing landed at all: all time over steps granted, as before. Chain result: 203-242k crafts/s at
+5ms, 1.9M at 45ms, exact, no long ticks. The many-job spiral fixed in 0.12.9 stays fixed. Not covered:
+output another task grabs as it lands still looks like no output (counting the task's own iteration
+counters would cover it). Tests: new headless check (hidden sub-pattern must use 85% of the budget;
+0.12.9 used 70%), 57 checks pass.
+
 ## 0.12.9
 
 **The budget prices the whole tick, not its worst visit.** 0.12.8 learned a step's cost from the tick's

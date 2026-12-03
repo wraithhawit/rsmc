@@ -40,10 +40,11 @@ package com.wraithhawit.rsmbac.structure;
  *   <li><b>A cold grant is sized for the configured budget</b>: {@code budget / 200us}, so 25
  *       steps at 5ms and 225 at 45ms. A fixed seed of 1,000 steps would already cost 75ms at the
  *       75us a step measured on a busy network.</li>
- *   <li><b>The cost per step is learned from the whole tick</b>: the time of every visit added up,
- *       divided by the iterations whose outputs landed. Idle visits add their time but not their
- *       burnt steps, so an idle loop cannot make work look cheap; it counts like Refined Storage's
- *       own bookkeeping, which every visit carries. A tick where nothing landed falls back to time
+ *   <li><b>The cost per step is learned from the whole tick</b>: the time of the visits whose output
+ *       landed, added up, divided by the iterations that landed. A visit nothing landed from is
+ *       left out: an idle loop would make work look cheap, and a sub-pattern whose output stays in
+ *       the task would make it look dear (0.12.9 charged its time to the root's output and left half
+ *       the budget unused on a two-level chain). A tick where nothing landed falls back to all time
  *       over steps granted, and then may only ease down slowly. With equal shares this is what the
  *       next tick's total will cost, whatever the mix of patterns. It is taken at once when higher and allowed to
  *       fall by at most half per tick, and an idle tick leaves it alone, so history survives the
@@ -126,8 +127,12 @@ public final class CraftingBudget {
     private int maxGrant;
     private long landed;
     private long tickWorstCost = -1L;
-    /** This tick's visits: their time added up, the iterations that landed, and the steps granted. */
+    /**
+     * This tick's visits: their time added up, the time of the visits whose output landed, the
+     * iterations that landed, and the steps granted.
+     */
     private long tickVisitNanos;
+    private long tickLandedNanos;
     private long tickLandedSteps;
     private long tickGrantedSteps;
     private long tickMostConfirmed;
@@ -170,6 +175,7 @@ public final class CraftingBudget {
         this.landed = 0L;
         this.tickWorstCost = -1L;
         this.tickVisitNanos = 0L;
+        this.tickLandedNanos = 0L;
         this.tickLandedSteps = 0L;
         this.tickGrantedSteps = 0L;
         this.tickMostConfirmed = 0L;
@@ -339,6 +345,9 @@ public final class CraftingBudget {
         // Kept for telemetry only; the estimate is the tick's own average (see learn()).
         this.tickWorstCost = Math.max(this.tickWorstCost, cost);
         this.tickVisitNanos += took;
+        if (confirmed > 0L) {
+            this.tickLandedNanos += took;
+        }
         this.tickLandedSteps += confirmed;
         this.tickGrantedSteps += Math.max(1, this.visitGrant);
         // A batch can land more than its one step; the cap is in steps.
@@ -348,12 +357,15 @@ public final class CraftingBudget {
 
     private void learn() {
         if (this.tickGrantedSteps > 0L) {
-            // The whole tick's time over the iterations that landed (over the grants if none did).
-            // Each visit's time carries Refined Storage's own work around it, so this is a little
-            // dearer than a bare step, which is the safe direction -- but unlike the worst single
-            // visit it cannot run away when many small grants share the tick.
+            // The visits whose output landed: their time over their iterations (all visits' time
+            // over the grants if none landed). Each visit's time carries Refined Storage's own work
+            // around it, so this is a little dearer than a bare step, which is the safe direction --
+            // but unlike the worst single visit it cannot run away when many small grants share the
+            // tick. A visit nothing landed from is left out either way: an idle loop would make work
+            // look cheap, and a sub-pattern whose output stays in the task (0.12.9 counted its time
+            // but not its work) would make it look dear -- half the budget unused on a 2-level chain.
             final long seen = Math.max(1L, this.tickLandedSteps > 0L
-                ? this.tickVisitNanos / this.tickLandedSteps : this.tickVisitNanos / this.tickGrantedSteps);
+                ? this.tickLandedNanos / this.tickLandedSteps : this.tickVisitNanos / this.tickGrantedSteps);
             if (seen >= this.nanosPerStep) {
                 this.nanosPerStep = seen;
             } else if (this.landed > 0L) {

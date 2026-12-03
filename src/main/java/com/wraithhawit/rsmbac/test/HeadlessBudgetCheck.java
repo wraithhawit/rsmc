@@ -54,6 +54,7 @@ public final class HeadlessBudgetCheck {
         aCallOutsideATickIsBoundedAndChangesNothing();
         aRandomWalkOfCostsStaysBounded();
         manyJobsWithOneSlowVisitDoNotSpiral();
+        aSubPatternWhoseOutputStaysInTheTaskDoesNotHalveTheBudget();
 
         System.out.printf("budget checks: %d%n", checks);
         if (FAILURES.isEmpty()) {
@@ -80,6 +81,8 @@ public final class HeadlessBudgetCheck {
         long batch = 1L;
         /** RS's own work on this visit beyond the Sim's usual overhead, e.g. a task's bookkeeping. */
         long extra;
+        /** False for a sub-pattern whose output stays in the task: real work storage never sees. */
+        boolean visible = true;
         long credits;
         long stepsGranted;
         long done;
@@ -144,7 +147,9 @@ public final class HeadlessBudgetCheck {
                     job.remaining -= n;
                     job.done += n;
                     job.credits = n - 1L;
-                    this.storage.merge(job.output, n * job.per, Long::sum);
+                    if (job.visible) {
+                        this.storage.merge(job.output, n * job.per, Long::sum);
+                    }
                     if (job.remaining <= 0L && job.credits <= 0L) {
                         break;
                     }
@@ -561,6 +566,36 @@ public final class HeadlessBudgetCheck {
             + fits + " that fit", perTick >= fits / 2);
         expect("21 jobs with one slow visit at 5ms: worst tick " + ms(max),
             max <= 5 * MS * 3 / 2 + 600 * US + 21 * 50 * US);
+    }
+
+    /**
+     * The 2026-12-03 chain test: oak log -> planks (a sub-pattern; its planks stay in the task) ->
+     * buttons (the root, whose output lands). 0.12.9 charged the planks visit's time to the buttons
+     * that landed, so a step looked ~2.2x dearer than it was and the structure used about half its
+     * budget: 130k crafts/s at 5ms against 0.12.8's 220k. Two levels deep here; deeper trees would
+     * have been worse.
+     */
+    private static void aSubPatternWhoseOutputStaysInTheTaskDoesNotHalveTheBudget() {
+        for (final long budget : new long[] {5 * MS, 45 * MS}) {
+            final Sim sim = new Sim(budget, MAXED);
+            final Job planks = new Job("planks", 100_000_000L, 400L);
+            planks.visible = false;
+            final Job buttons = new Job("buttons", 100_000_000L, 400L);
+            final List<Job> chain = List.of(planks, buttons);
+            sim.ticks(chain, 100);
+            long sum = 0L;
+            long max = 0L;
+            for (int i = 0; i < 200; i++) {
+                final long took = sim.tick(chain);
+                sum += took;
+                max = Math.max(max, took);
+            }
+            final long mean = sum / 200;
+            expect("a hidden sub-pattern at " + ms(budget) + ": mean tick " + ms(mean)
+                + " uses at least 85% of the budget", mean >= budget * 85 / 100);
+            expect("a hidden sub-pattern at " + ms(budget) + ": worst tick " + ms(max),
+                max <= budget + budget / 2 + 2 * sim.overhead);
+        }
     }
 
     private static void expect(final String what, final boolean ok) {

@@ -8,6 +8,11 @@ gets an entry in each.
 The rule is adopted from rstweaks, where it was learned the hard way: versions 0.2.18
 through 0.2.46 of that mod were never written down and the detail is unrecoverable.
 
+0.12.10
+-------
+  HIDDEN SUB-PATTERNS DON'T HALVE THE BUDGET - price steps from the visits whose output landed; 0.12.9 also
+  charged sub-patterns whose output stays in the task, and ran a 2-level chain at 130k crafts/s (now 240k).
+
 0.12.9
 ------
   BUDGET PRICES THE WHOLE TICK - the cost per step is all visit time over the iterations that landed, not
