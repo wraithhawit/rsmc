@@ -6,6 +6,7 @@ import com.wraithhawit.rsmbac.block.ControllerBlock;
 import com.wraithhawit.rsmbac.block.ControllerBlockEntity;
 import com.wraithhawit.rsmbac.block.ControllerState;
 import com.wraithhawit.rsmbac.menu.StructurePatterns;
+import com.wraithhawit.rsmbac.structure.CraftingBudget;
 import com.wraithhawit.rsmbac.structure.LevelBlockSource;
 import com.wraithhawit.rsmbac.structure.MultiblockShape;
 import com.wraithhawit.rsmbac.structure.MultiblockShape.Result;
@@ -25,6 +26,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 
+import java.util.Locale;
 import javax.annotation.Nullable;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -328,33 +330,41 @@ public final class StructureInfoCommand {
     }
 
     /**
-     * What the tick budget is currently allowing, and whether it is holding anything back.
+     * What the last tick's crafting was granted and how long it took.
      *
      * <p>Worth printing because a throttled structure and a slow one look identical from in front of
-     * it. If crafting seems slower than the speed line says, this is the line that explains it — and
-     * if it says the budget is not throttling, the slowness is somewhere else entirely.
+     * it. Grants are what Refined Storage was allowed, not what it did (an idle pattern burns its
+     * grant); "landed" is outputs that reached storage. Before 0.12.8 this line printed a per-pattern
+     * allowance that read as a structure-wide number and misled a whole load test.
      */
     private static void reportBudget(final CommandSourceStack source, final ServerPlayer player,
                                      @Nullable final int[] controller) {
-        if (controller == null || Config.maxCraftingMillisPerTick <= 0) {
-            line(source, ChatFormatting.DARK_GRAY,
-                "  budget    off (maxCraftingMillisPerTick = 0)");
+        if (controller == null) {
             return;
         }
         final BlockPos pos = new BlockPos(controller[0], controller[1], controller[2]);
         if (!(player.level().getBlockEntity(pos) instanceof ControllerBlockEntity entity)) {
             return;
         }
-        final int rate = entity.stepBehavior().stepsPerTick();
-        final int allowed = entity.currentAllowance();
-        final boolean throttling = allowed < rate;
-        line(source, throttling ? ChatFormatting.YELLOW : ChatFormatting.DARK_GRAY,
-            "  budget    " + Config.maxCraftingMillisPerTick + "ms/tick -> " + allowed
-                + " of " + rate + " steps"
-                + (throttling
-                    ? "  (throttling to keep the tick short; raise maxCraftingMillisPerTick to"
-                        + " favour crafting speed)"
-                    : "  (not throttling)"));
+        final CraftingBudget.Telemetry t = entity.budgetTelemetry();
+        final String work = String.format(Locale.ROOT, "%.2fms (max %.2fms over %d ticks)",
+            t.workNanos() / 1e6, t.windowMaxNanos() / 1e6, CraftingBudget.WINDOW);
+        final String spent = "  last tick " + t.visits() + " visits, " + t.granted() + " steps granted"
+            + (t.denied() > 0 ? ", " + t.denied() + " visits waited" : "") + ", " + t.landed()
+            + " landed, " + work;
+        if (Config.maxCraftingMillisPerTick <= 0) {
+            line(source, ChatFormatting.DARK_GRAY,
+                "  budget    off (maxCraftingMillisPerTick = 0): every pattern gets the full rate");
+            line(source, ChatFormatting.DARK_GRAY, spent);
+            return;
+        }
+        final boolean holding = t.denied() > 0
+            || t.maxGrant() > 0 && t.maxGrant() < entity.stepBehavior().stepsPerTick();
+        line(source, holding ? ChatFormatting.YELLOW : ChatFormatting.DARK_GRAY,
+            "  budget    " + Config.maxCraftingMillisPerTick + "ms/tick shared by every pattern;"
+                + String.format(Locale.ROOT, " a step costs ~%.1fus, a grant may reach %d",
+                    t.nanosPerStep() / 1e3, Math.min(t.cap(), entity.stepBehavior().stepsPerTick())));
+        line(source, ChatFormatting.DARK_GRAY, spent);
     }
 
     private static void reportFormed(final CommandSourceStack source, final ServerPlayer player,

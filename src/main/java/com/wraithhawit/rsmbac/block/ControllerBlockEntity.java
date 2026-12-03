@@ -10,6 +10,9 @@ import com.refinedmods.refinedstorage.api.autocrafting.task.Task;
 import com.refinedmods.refinedstorage.api.network.Network;
 import com.refinedmods.refinedstorage.api.network.energy.EnergyNetworkComponent;
 import com.refinedmods.refinedstorage.api.network.impl.node.patternprovider.PatternProviderNetworkNode;
+import com.refinedmods.refinedstorage.api.network.storage.StorageNetworkComponent;
+import com.refinedmods.refinedstorage.api.resource.ResourceAmount;
+import com.refinedmods.refinedstorage.api.storage.root.RootStorage;
 import com.refinedmods.refinedstorage.common.api.RefinedStorageApi;
 import com.refinedmods.refinedstorage.common.api.support.network.InWorldNetworkNodeContainer;
 import com.refinedmods.refinedstorage.common.api.support.network.NetworkNodeContainerProvider;
@@ -20,6 +23,7 @@ import com.wraithhawit.rsmbac.RSMBAC;
 import com.wraithhawit.rsmbac.content.RsmcBlockEntities;
 import com.wraithhawit.rsmbac.integration.FluidSubstitution;
 import com.wraithhawit.rsmbac.menu.StructurePatterns;
+import com.wraithhawit.rsmbac.structure.BudgetedStepBehavior;
 import com.wraithhawit.rsmbac.structure.CraftingBudget;
 import com.wraithhawit.rsmbac.structure.JoinGrace;
 import com.wraithhawit.rsmbac.structure.PatternChanges;
@@ -176,26 +180,50 @@ public class ControllerBlockEntity extends BlockEntity {
         return provider;
     }
 
-    /** What Refined Storage was last told this structure's speed is. */
+    /** What Refined Storage was last told this structure's speed is: the rating, before the budget. */
     public StructureStepBehavior stepBehavior() {
         return this.stepBehavior;
     }
 
     private void setStepBehavior(final StructureStepBehavior behavior) {
         this.stepBehavior = behavior;
-        this.node.setStepBehavior(behavior);
-        // The budget compares against what RS was last told, and syncNode has just told it
-        // something directly. Without this a structure that grew or lost power would keep the old
-        // comparison and skip the next update.
-        this.toldSteps = behavior.stepsPerTick();
+        this.installStepBehavior();
     }
 
-    /** What Refined Storage was last told, which is the structure's rate minus any throttling. */
-    private int toldSteps = -1;
+    /** The behaviour object Refined Storage holds, and the node it was handed to. */
+    @Nullable
+    private BudgetedStepBehavior installed;
+    @Nullable
+    private PatternProviderNetworkNode installedOn;
 
-    /** What the tick budget currently allows, for {@code /rsmbac info}. */
+    /**
+     * Hands RS the budgeted behaviour for the current rating, if it does not already hold it.
+     *
+     * <p>Checked every tick as well as on a rating change, because {@link #rebuildNode} replaces
+     * the node and a new node starts with Refined Storage's default speed.
+     */
+    private void installStepBehavior() {
+        if (this.installed != null && this.installed.rated() == this.stepBehavior
+            && this.installedOn == this.node) {
+            return;
+        }
+        this.installed = new BudgetedStepBehavior(this.stepBehavior, this.budget, this.outputs,
+            Config::budgetNanos);
+        this.installedOn = this.node;
+        this.node.setStepBehavior(this.installed);
+    }
+
+    /**
+     * What one visit could be granted right now if it were alone, for tools that print the old
+     * "allowance". Per visit, not per structure; see {@link #budgetTelemetry} for what was spent.
+     */
     public int currentAllowance() {
-        return this.budget.currentAllowance(this.stepBehavior.stepsPerTick());
+        return this.budget.currentAllowance(this.stepBehavior.stepsPerTick(), Config.budgetNanos());
+    }
+
+    /** What the last tick's crafting was granted and took, for {@code /rsmbac info} and tests. */
+    public CraftingBudget.Telemetry budgetTelemetry() {
+        return this.budget.telemetry();
     }
 
     public PatternProviderNetworkNode node() {
@@ -219,28 +247,21 @@ public class ControllerBlockEntity extends BlockEntity {
         if (currentLevel == null || currentLevel.isClientSide()) {
             return;
         }
-        final long budgetNanos = Config.budgetNanos();
-        // The STRUCTURE's rate, never the throttled one. this.stepBehavior is only ever written by
-        // syncNode, so it stays the ceiling; reading back what we last told Refined Storage would
-        // ratchet the allowance downwards and never let it recover.
-        final int rate = this.stepBehavior.stepsPerTick();
-        final int allowed = this.budget.allowedSteps(rate, budgetNanos);
-        // Told to RS only when it changed. Cheap either way, but a write per tick to a field the
-        // crafting engine reads is worth not doing for no reason.
-        if (allowed != this.toldSteps) {
-            this.node.setStepBehavior(
-                new StructureStepBehavior(allowed, this.stepBehavior.active()));
-            this.toldSteps = allowed;
+        this.installStepBehavior();
+        this.outputs.bind(this.node.getNetwork());
+        // The tick's deadline starts here, immediately before doWork, and every grant RS asks for
+        // inside it is sized against what is left. nanoTime because this is an interval: a
+        // monotonic clock cannot hand back a negative one if the wall clock moves.
+        this.budget.open(System.nanoTime(), Config.budgetNanos());
+        try {
+            this.node.doWork();
+        } finally {
+            // In a finally so an exception out of Refined Storage cannot leave a tick open, which
+            // would make every later grant answer as if it were still inside this one.
+            this.budget.close(System.nanoTime(), this.outputs);
+            this.outputs.unbind();
         }
-        final long started = System.nanoTime();
-        this.node.doWork();
-        // Outside the measurement below, which prices the crafting engine and must not be made to
-        // look slower by the bookkeeping that follows it.
-        final long worked = System.nanoTime() - started;
         this.markTaskProgress();
-        // nanoTime rather than the game clock: this is an elapsed interval, and a monotonic source
-        // cannot hand back a negative one if the wall clock moves under us.
-        this.budget.record(worked, allowed, rate, budgetNanos);
         // Every tick, and deliberately not part of the refresh above.
         //
         // Handing patterns over used to happen only inside refreshStateOccasionally, so it inherited
@@ -261,6 +282,52 @@ public class ControllerBlockEntity extends BlockEntity {
      * flattening the tick on its own.
      */
     private final CraftingBudget budget = new CraftingBudget();
+
+    /** Reads network storage for the budget, to see which grants actually landed outputs. */
+    private final NetworkOutputs outputs = new NetworkOutputs();
+
+    /**
+     * How much of a pattern's main output the network holds, read before and after each visit.
+     *
+     * <p>That difference is the budget's only evidence that a grant did real work. Time alone
+     * cannot tell an idle loop from cheap crafting; an unreleased fix that tried starved crafting
+     * (2026-12-02). Outputs a task keeps, or that another task intercepts, are missed, so this
+     * undercounts, which only makes the budget more cautious.
+     */
+    private static final class NetworkOutputs implements CraftingBudget.OutputGauge {
+        @Nullable
+        private RootStorage storage;
+
+        void bind(@Nullable final Network network) {
+            this.storage = network == null ? null : network.getComponent(StorageNetworkComponent.class);
+        }
+
+        void unbind() {
+            this.storage = null;
+        }
+
+        @Nullable
+        private static ResourceAmount primary(final Object key) {
+            if (!(key instanceof Pattern pattern)) {
+                return null;
+            }
+            final List<ResourceAmount> outputs = pattern.layout().outputs();
+            return outputs.isEmpty() ? null : outputs.get(0);
+        }
+
+        @Override
+        public long stored(final Object key) {
+            final RootStorage current = this.storage;
+            final ResourceAmount output = primary(key);
+            return current == null || output == null ? -1L : current.get(output.resource());
+        }
+
+        @Override
+        public long perIteration(final Object key) {
+            final ResourceAmount output = primary(key);
+            return output == null ? 0L : output.amount();
+        }
+    }
 
     /**
      * Keeps the node and the screen in step with the blocks that are actually there.

@@ -70,7 +70,7 @@ tasks.register('joinGraceCheck', JavaExec) {
 
 tasks.register('budgetCheck', JavaExec) {
     group = 'verification'
-    description = 'Proves the crafting tick budget backs off, recovers, and settles.'
+    description = 'Proves the crafting tick budget bounds every tick, shares it fairly, and still reaches full speed.'
     classpath = sourceSets.main.runtimeClasspath + sourceSets.main.compileClasspath
     mainClass = 'com.wraithhawit.rsmbac.test.HeadlessBudgetCheck'
 }

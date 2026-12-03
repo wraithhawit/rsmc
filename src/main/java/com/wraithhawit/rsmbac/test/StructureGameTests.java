@@ -38,6 +38,8 @@ import com.refinedmods.refinedstorage.common.autocrafting.patterngrid.PatternTyp
 import com.refinedmods.refinedstorage.common.content.DataComponents;
 import com.refinedmods.refinedstorage.common.support.resource.ItemResource;
 import com.wraithhawit.rsmbac.block.ControllerBlockEntity;
+import com.wraithhawit.rsmbac.structure.BudgetedStepBehavior;
+import com.wraithhawit.rsmbac.structure.CraftingBudget;
 import com.wraithhawit.rsmbac.structure.StructureStepBehavior;
 import com.wraithhawit.rsmbac.Config;
 import com.wraithhawit.rsmbac.PatternImport;
@@ -1933,6 +1935,99 @@ public final class StructureGameTests {
     }
 
     /**
+     * Refined Storage really steps the structure's tasks through the budget, and the budget really
+     * sees their outputs land.
+     *
+     * <p>The headless check proves the arithmetic against a model of RS's loop. This proves the
+     * model is wired to the real thing: the node holds a {@link BudgetedStepBehavior} (read back
+     * reflectively, because RS keeps the field private), the grants RS asked for were counted, and
+     * the cakes that reached network storage were seen as landed -- the evidence the budget grows
+     * grants from. If the storage reading were broken, crafting would still work and grants would
+     * just never grow past a cold one, which no other test would notice.
+     */
+    @GameTest(template = "empty8", timeoutTicks = 300)
+    public static void refinedStorageStepsThroughTheBudgetAndOutputsLand(final GameTestHelper helper) {
+        buildShell(helper, 1);
+        helper.setBlock(new BlockPos(2, 1, 1), RsmcBlocks.CPUS.get(CpuTier.SIXTY_FOUR_X).get());
+        helper.setBlock(new BlockPos(2, 1, 2), RsmcBlocks.PATTERN_STORAGE.get());
+
+        final BlockPos controllerPos = controllerPos(helper);
+        if (controllerPos == null) {
+            helper.fail("the test shell did not place a Controller");
+            return;
+        }
+        final BlockPos cable = controllerPos.relative(Direction.WEST);
+        helper.setBlock(cable, rsBlock("cable"));
+        helper.setBlock(cable.relative(Direction.WEST), rsBlock("creative_controller"));
+        helper.setBlock(cable.above(), rsBlock("creative_storage_block"));
+
+        helper.runAfterDelay(60L, () -> {
+            if (!(helper.getBlockEntity(controllerPos)
+                instanceof ControllerBlockEntity controller)) {
+                helper.fail("no ControllerBlockEntity at " + controllerPos);
+                return;
+            }
+            final long grantedBefore = controller.budgetTelemetry().totalGranted();
+            final long landedBefore = controller.budgetTelemetry().totalLanded();
+            controller.node().addTask(new TaskImpl(cakeJob(5)));
+
+            helper.runAfterDelay(40L, () -> {
+                final Network network = cableNetwork(helper, cable);
+                if (network == null) {
+                    helper.fail("the cable beside the Controller has no network");
+                    return;
+                }
+                final long cakes = network.getComponent(StorageNetworkComponent.class)
+                    .get(new ItemResource(Items.CAKE));
+                final CraftingBudget.Telemetry t = controller.budgetTelemetry();
+                final Object installed;
+                try {
+                    final Field field = PatternProviderNetworkNode.class.getDeclaredField("stepBehavior");
+                    field.setAccessible(true);
+                    installed = field.get(controller.node());
+                } catch (final ReflectiveOperationException e) {
+                    helper.fail("could not read the node's step behaviour: " + e);
+                    return;
+                }
+                if (!(installed instanceof BudgetedStepBehavior budgeted)) {
+                    helper.fail("Refined Storage holds a " + installed + ", not the budgeted"
+                        + " behaviour, so the budget is not what it is stepping through");
+                    return;
+                }
+                if (cakes != 5L) {
+                    helper.fail("the job made " + cakes + " of 5 cakes in 40 ticks");
+                    return;
+                }
+                if (t.totalGranted() - grantedBefore < 5L) {
+                    helper.fail("5 cakes were made but only " + (t.totalGranted() - grantedBefore)
+                        + " steps were granted: RS is not asking the budget");
+                    return;
+                }
+                if (t.totalLanded() - landedBefore != 5L) {
+                    helper.fail("5 cakes reached storage but the budget saw "
+                        + (t.totalLanded() - landedBefore) + " land, so it can never confirm work"
+                        + " and grants would stay cold forever");
+                    return;
+                }
+                // Outside a tick: bounded, and it records nothing.
+                final long ticks = t.totalTicks();
+                final int outside = budgeted.getSteps(null);
+                final long budgetNanos = Config.budgetNanos();
+                if (budgetNanos > 0L && outside > CraftingBudget.coldGrant(budgetNanos)) {
+                    helper.fail("a grant asked for outside a tick was " + outside
+                        + ", more than a cold one");
+                    return;
+                }
+                if (controller.budgetTelemetry().totalTicks() != ticks) {
+                    helper.fail("a grant outside a tick changed the budget's books");
+                    return;
+                }
+                helper.succeed();
+            });
+        });
+    }
+
+    /**
      * A structure that loads at its saved size still hands its patterns to the network.
      *
      * <p>The risk this guards is specific to 0.11.6. When the saved size matches the scan,
@@ -2113,6 +2208,35 @@ public final class StructureGameTests {
      * resource, a pattern with an ingredient and an output (so the pattern codec runs and not just
      * the header), a non-empty internal storage, and a state that is not the default.
      */
+    /** A running job: {@code n} cakes from {@code n} wheat already extracted into the task. */
+    private static TaskSnapshot cakeJob(final long n) {
+        final ItemResource cake = new ItemResource(Items.CAKE);
+        final ItemResource wheat = new ItemResource(Items.WHEAT);
+        final Pattern pattern = new Pattern(UUID.randomUUID(), new PatternLayout(
+            List.of(new Ingredient(1, List.of(wheat))),
+            List.of(new ResourceAmount(cake, 1)),
+            List.of(),
+            com.refinedmods.refinedstorage.api.autocrafting.PatternType.INTERNAL));
+        final MutableResourceList internalStorage = MutableResourceListImpl.create();
+        internalStorage.add(wheat, n);
+        return new TaskSnapshot(
+            TaskId.create(),
+            cake,
+            n,
+            Actor.EMPTY,
+            false,
+            1234L,
+            Map.of(pattern, new TaskSnapshot.PatternSnapshot(true, pattern,
+                Map.of(0, Map.of(wheat, n)),
+                new TaskSnapshot.InternalPatternSnapshot(n, n),
+                null)),
+            List.of(),
+            MutableResourceListImpl.create(),
+            internalStorage,
+            TaskState.RUNNING,
+            false);
+    }
+
     private static TaskSnapshot plantedTask() {
         final ItemResource cake = new ItemResource(Items.CAKE);
         final ItemResource wheat = new ItemResource(Items.WHEAT);

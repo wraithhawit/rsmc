@@ -5,6 +5,36 @@ exact build.
 
 `VERSIONS.txt` is the short form of this file — one or two lines per version. Both are maintained;
 this one carries the reasoning, that one is the index.
+## 0.12.9
+
+**The budget prices the whole tick, not its worst visit.** 0.12.8 learned a step's cost from the tick's
+dearest visit. Every visit's time also carries Refined Storage's own work around it, so with many small
+grants one visit's bookkeeping made every step look dear, grants shrank, and the same bookkeeping looked
+dearer still. Found in the 2026-12-02 night load test at 5ms (the default): with 12 or more burst jobs
+queued it fell to 63 steps a tick in 2ms of the budget, at an estimated 197us a step (really ~11us), and
+3 of every 4 bursts never finished. The estimate is now all visit time in the tick over the iterations
+whose outputs landed (time over steps granted when nothing landed). An idle visit adds its time but not
+its burnt steps, so idle loops still cannot make work look cheap, and the 2x growth cap and the
+rise-at-once / fall-slowly rules are unchanged. With equal shares this is what the next tick's total
+costs; it settles at (budget - visits x overhead) / step cost. Result at 5ms under the same load:
+glowstone bursts in 164-257s against 0.12.6's 162-390s and 0.12.8's 346s-never, exact outputs. Tests: new
+headless check (21 jobs, one slow visit, 5ms: 0.12.8 grants 25 of ~304 steps that fit), 53 checks pass.
+Reviewed by Astra (keep it; watch work whose outputs are not visible in storage).
+
+## 0.12.8
+
+**No freeze when a big job starts.** Every 2 minutes a 3 x 2M burst on a 16^3 structure froze the server
+for ~11 seconds (LuV/ZPM load test, 2026-12-01): the old budget let the allowance climb back to the full
+rate on idle ticks, it was per pattern rather than per structure, and it only cut back after a tick had
+already overrun. Now the Controller opens a deadline immediately before doWork and every grant Refined
+Storage asks for is sized from the time left, shared over the visits still expected this tick, at a
+learned cost per step; a cold grant is budget / 200us; grants grow at most twofold a tick from output
+actually seen landing in storage; when the budget cannot serve every visit the first claim rotates. A
+budget of 0 is exactly the old full-rate behaviour. RS is handed a BudgetedStepBehavior;
+StructureStepBehavior stays the rating. /rsmbac info prints what was granted and what it took instead of
+the misleading per-pattern allowance. Result at 45ms: no tick over 100ms within 10s of a burst (0.12.6:
+3.4-5.7s every burst), restart under a backlog exact. Design from Astra's review of the hand-off.
+
 ## 0.12.6
 
 **GT circuits through the card.** gttweaks sets a pattern's GregTech circuit on the block an autocrafter

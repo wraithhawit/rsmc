@@ -8,6 +8,16 @@ gets an entry in each.
 The rule is adopted from rstweaks, where it was learned the hard way: versions 0.2.18
 through 0.2.46 of that mod were never written down and the detail is unrecoverable.
 
+0.12.9
+------
+  BUDGET PRICES THE WHOLE TICK - the cost per step is all visit time over the iterations that landed, not
+  the worst visit: at 5ms with 12+ queued jobs 0.12.8 spiralled down to 63 steps a tick in 2ms of budget.
+
+0.12.8
+------
+  NO FREEZE WHEN A BIG JOB STARTS - the crafting budget is a per-tick deadline shared by every visit, grants
+  sized from a learned cost and grown at most 2x a tick from confirmed output (was: 11s ticks after idle).
+
 0.12.6
 ------
   DELIVERY LISTENER - WirelessCardApi.addDeliveryListener reports the linked blocks each push fed, so

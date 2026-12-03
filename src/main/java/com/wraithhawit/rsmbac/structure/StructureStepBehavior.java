@@ -18,6 +18,10 @@ import com.refinedmods.refinedstorage.api.autocrafting.task.StepBehavior;
  *
  * <p>The rate is per pattern, as far as RS is concerned, but a structure's speed is a property of
  * the structure -- so every pattern gets the same answer. A CPU does not know what it is making.
+ *
+ * <p>Since 0.12.8 this is the <em>rating</em>, not what Refined Storage is handed: the node gets a
+ * {@link BudgetedStepBehavior}, which spends this rate through the tick's {@link CraftingBudget}.
+ * With the budget at 0 the two answer identically.
  */
 public record StructureStepBehavior(int stepsPerTick, boolean active) implements StepBehavior {
     /** A structure that is not formed or not powered does nothing, rather than doing it slowly. */
