@@ -40,6 +40,28 @@ public final class BudgetedStepBehavior implements StepBehavior {
         return this.rated;
     }
 
+    /**
+     * When the visit {@link #getSteps} last granted should be over, in {@link System#nanoTime()}
+     * terms; {@link Long#MAX_VALUE} when no deadline applies. Optional: Refined Storage never calls
+     * it. rstweaks' batched stepping looks it up by name and ends a visit early once it has passed,
+     * because a batched grant is priced at the batched cost but can finish at the full one (see
+     * {@link CraftingBudget#visitDeadline()}). Public and dependency-free on purpose.
+     *
+     */
+    public long visitDeadlineNanos() {
+        return this.budget.visitDeadline();
+    }
+
+    /**
+     * A loop owner's promise, made right before {@link #getSteps}, to end the coming visit at
+     * {@link #visitDeadlineNanos()}. That lets the visit be sized from the full landings of earlier
+     * bounded visits instead of the grant-clamped ones (0.12.12, the credit-drain fix). Optional and
+     * dependency-free like the deadline itself; rstweaks 0.22.26+ calls it by name.
+     */
+    public void armNextVisit() {
+        this.budget.armNextVisit();
+    }
+
     @Override
     public boolean canStep(final Pattern pattern) {
         return this.rated.canStep(pattern);

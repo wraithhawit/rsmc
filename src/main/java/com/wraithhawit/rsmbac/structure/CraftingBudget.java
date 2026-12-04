@@ -107,6 +107,20 @@ public final class CraftingBudget {
     /** The most iterations one visit was recently seen to land. Bounds how big a grant may grow. */
     private long confirmedSteps;
 
+    /**
+     * The same, counted in full -- not clamped to the visit's grant -- for visits whose loop owner
+     * enforced {@link #visitDeadline()} (rstweaks 0.22.24+ batching: it asks for the deadline right
+     * after the grant). A batch lands up to 1,024 iterations from one step call and pays for them
+     * with credits over the following calls; clamped to a 25-step grant, that evidence kept grants
+     * at the cold size while the credits drained 25 a tick (D5 trace 2026-12-03: 34 credit-only
+     * visits, 1.7 s per batch). Uncapped growth is safe only where the visit's time is bounded by
+     * its deadline, so it is used only while the visits are seen to be (Astra, 2026-12-03).
+     */
+    private long armedConfirmedSteps;
+
+    /** The next visit's loop owner has said it will end the visit at its deadline. */
+    private boolean nextVisitArmed;
+
     /** Visits counted last tick, denied ones included: the expected number for this tick. */
     private int expectedVisits;
 
@@ -127,6 +141,11 @@ public final class CraftingBudget {
     private int maxGrant;
     private long landed;
     private long tickWorstCost = -1L;
+    private long tickMostArmedConfirmed;
+    /** The visit granted last asked for its deadline: a loop owner is enforcing it. */
+    private boolean visitArmed;
+    /** The cap the visit granted last would have had from the clamped evidence alone. */
+    private long visitUnarmedCap;
     /**
      * This tick's visits: their time added up, the time of the visits whose output landed, the
      * iterations that landed, and the steps granted.
@@ -140,6 +159,13 @@ public final class CraftingBudget {
     // ---------------------------------------------------------------- the visit in progress
 
     private Object visitKey;
+    /**
+     * When the visit just granted should be over: its start plus its grant at the learned price.
+     * {@link Long#MAX_VALUE} when no deadline applies (budget off, or no tick open). Read by
+     * rstweaks' batched stepping, which can do a grant's first steps far cheaper than the rest and
+     * otherwise runs the dear remainder past the tick (see {@link #visitDeadline()}).
+     */
+    private long visitDeadline = Long.MAX_VALUE;
     private long visitStart;
     private long visitStored;
     private int visitGrant;
@@ -179,6 +205,9 @@ public final class CraftingBudget {
         this.tickLandedSteps = 0L;
         this.tickGrantedSteps = 0L;
         this.tickMostConfirmed = 0L;
+        this.tickMostArmedConfirmed = 0L;
+        this.visitArmed = false;
+        this.nextVisitArmed = false;
         this.visitKey = null;
         if (!this.enabled) {
             // Switched off: forget everything, so turning it back on starts cold rather than from
@@ -208,6 +237,11 @@ public final class CraftingBudget {
             return outsideTick(rate, this.budgetNanos);
         }
         this.finishVisit(now, gauge);
+        this.visitDeadline = Long.MAX_VALUE;
+        // Armed only if the loop owner said so before this grant: the cap is chosen here, so a
+        // signal that arrived after it could not make this grant safe (Astra, 2026-12-03).
+        this.visitArmed = this.nextVisitArmed;
+        this.nextVisitArmed = false;
         final int index = this.visits++;
         if (rate <= 0) {
             this.denied++;
@@ -247,6 +281,8 @@ public final class CraftingBudget {
         }
         steps = Math.min(steps, Math.min(rate, this.cap()));
         final int grant = (int) Math.max(1L, steps);
+        this.visitUnarmedCap = Math.max(coldGrant(this.budgetNanos), GROWTH * this.confirmedSteps);
+        this.visitDeadline = saturatingAdd(now, saturatingMultiply(grant, cost));
         this.beginVisit(key, now, grant, true, gauge);
         return grant;
     }
@@ -261,12 +297,60 @@ public final class CraftingBudget {
         }
         this.finishVisit(now, gauge);
         this.open = false;
+        this.visitDeadline = Long.MAX_VALUE;
+        this.visitArmed = false;
+        this.nextVisitArmed = false;
         final long work = Math.max(0L, now - this.openedAt);
         if (this.enabled) {
             this.learn();
         }
         this.expectedVisits = this.visits;
         this.record(work);
+    }
+
+    /**
+     * When the visit granted last should end: its start plus its grant at the learned price per step.
+     *
+     * <p>Refined Storage cannot be interrupted inside a grant, and normally does not need to be: the
+     * grant was sized so the visit fits. rstweaks' batched stepping breaks that assumption. It runs
+     * a grant's first steps in batches at a fraction of a step's cost, so the price learned here is
+     * the batched one, and once its per-tick batch allowance is spent the rest of the grant runs
+     * step by step at the full cost -- 2026-12-03 trace: 58,262 ordinary steps after the batches,
+     * 346 ms of a 364 ms tick. A loop owner that can end the visit early checks this instead.
+     *
+     * @return the deadline in {@link System#nanoTime()} terms, or {@link Long#MAX_VALUE} when none
+     *         applies (budget off, outside a tick, or no visit granted)
+     */
+    public long visitDeadline() {
+        return this.open && this.enabled ? this.visitDeadline : Long.MAX_VALUE;
+    }
+
+    /**
+     * Called by a loop owner right before it asks for the next grant, promising to end that visit
+     * at {@link #visitDeadline()}. Such a visit may be sized from the full landings of earlier
+     * bounded visits (see {@link #armedConfirmedSteps}); a visit without the promise never is, so a
+     * loop owner that stops enforcing gets the clamped cap on its very next grant.
+     */
+    public void armNextVisit() {
+        if (this.open && this.enabled) {
+            this.nextVisitArmed = true;
+        }
+    }
+
+    /** Whether the visit granted last was promised to end at its deadline (telemetry, traces). */
+    public boolean visitArmed() {
+        return this.visitArmed;
+    }
+
+    private static long saturatingAdd(final long a, final long b) {
+        final long r = a + b;
+        return ((a ^ r) & (b ^ r)) < 0L ? Long.MAX_VALUE : r;
+    }
+
+    private static long saturatingMultiply(final long a, final long b) {
+        final long hi = Math.multiplyHigh(a, b);
+        final long lo = a * b;
+        return (hi == 0L && lo >= 0L) ? lo : Long.MAX_VALUE;
     }
 
     /** A grant for a caller outside any tick: bounded, and without side effects. */
@@ -284,7 +368,12 @@ public final class CraftingBudget {
 
     /** The largest grant one visit can get this tick, before the rated ceiling and the clock. */
     private long cap() {
-        return Math.max(coldGrant(this.budgetNanos), GROWTH * this.confirmedSteps);
+        return Math.max(coldGrant(this.budgetNanos), GROWTH * this.confirmedFor(this.visitArmed));
+    }
+
+    /** The confirmed size a grant may grow from: in full while visits are deadline-bounded. */
+    private long confirmedFor(final boolean armed) {
+        return armed ? Math.max(this.confirmedSteps, this.armedConfirmedSteps) : this.confirmedSteps;
     }
 
     /**
@@ -296,7 +385,7 @@ public final class CraftingBudget {
             return Math.max(0, rate);
         }
         final long byTime = Math.max(1L, budgetNanos / Math.max(1L, this.nanosPerStep));
-        final long cap = Math.max(coldGrant(budgetNanos), GROWTH * this.confirmedSteps);
+        final long cap = Math.max(coldGrant(budgetNanos), GROWTH * this.confirmedFor(false));
         return (int) Math.min(rate, Math.min(byTime, cap));
     }
 
@@ -350,9 +439,20 @@ public final class CraftingBudget {
         }
         this.tickLandedSteps += confirmed;
         this.tickGrantedSteps += Math.max(1, this.visitGrant);
-        // A batch can land more than its one step; the cap is in steps.
-        this.tickMostConfirmed =
-            Math.max(this.tickMostConfirmed, Math.min(confirmed, (long) this.visitGrant));
+        // A batch can land more than its one step; the cap is in steps -- unless the visit was bounded
+        // by its deadline, where a batch's full landing is the evidence (see armedConfirmedSteps).
+        // Bounded visits feed only their own evidence: what they earned must not outlive the bound. If
+        // enforcement stops, the clamped evidence has only decayed meanwhile, so grants restart cold
+        // -- 0.12.11's behaviour -- after at most one visit sized while the bound was still seen.
+        if (this.visitArmed) {
+            this.tickMostArmedConfirmed = Math.max(this.tickMostArmedConfirmed, confirmed);
+        } else {
+            // Clamped to the visit's grant as always, and to what the clamped evidence alone would
+            // have granted: the first unbounded visit after a bounded spell may have been sized by
+            // the bounded evidence, and must not hand that size on.
+            this.tickMostConfirmed = Math.max(this.tickMostConfirmed,
+                Math.min(confirmed, Math.min((long) this.visitGrant, this.visitUnarmedCap)));
+        }
     }
 
     private void learn() {
@@ -382,6 +482,10 @@ public final class CraftingBudget {
         final long decay = this.confirmedSteps == 0L
             ? 0L : Math.max(1L, this.confirmedSteps >> TRUST_DECAY_SHIFT);
         this.confirmedSteps = Math.max(this.tickMostConfirmed, this.confirmedSteps - decay);
+        final long armedDecay = this.armedConfirmedSteps == 0L
+            ? 0L : Math.max(1L, this.armedConfirmedSteps >> TRUST_DECAY_SHIFT);
+        this.armedConfirmedSteps =
+            Math.max(this.tickMostArmedConfirmed, this.armedConfirmedSteps - armedDecay);
         if (this.denied > 0 && this.visits > 0) {
             this.rotation = (int) ((this.rotation + (long) this.served) % this.visits);
         } else {
@@ -392,6 +496,8 @@ public final class CraftingBudget {
     private void forget() {
         this.nanosPerStep = COLD_NANOS_PER_STEP;
         this.confirmedSteps = 0L;
+        this.armedConfirmedSteps = 0L;
+        this.nextVisitArmed = false;
         this.rotation = 0;
     }
 

@@ -5,6 +5,56 @@ exact build.
 
 `VERSIONS.txt` is the short form of this file — one or two lines per version. Both are maintained;
 this one carries the reasoning, that one is the index.
+## 0.12.12
+
+**Credit drain fixed: a deadline-bounded visit's batch counts in full towards later grants.** D5 trace
+(2026-12-03, budget 5 ms, rstweaks batching + fix D):
+- A 1,024-iteration batch landed in a visit granted 25 steps, and `finishVisit` confirmed only
+  `min(landed, grant)` = 25.
+- The 1,023 credits then drained over credit-only visits that landed nothing, so `confirmedSteps` decayed and
+  grants sat at the cold 25-50.
+- Result: one batch every ~34 ticks; batching gave 1.33x at 5 ms against 2x at 45 ms; the blocked 2M emerald
+  craft took 359 s vs 363 s.
+
+A loop owner that will end the visit at its deadline now says so **before** asking for the grant:
+`BudgetedStepBehavior.armNextVisit()` (rstweaks 0.22.26+ calls it by name, under the same gates as its
+deadline: batching, `batchedVisitDeadline`, resolved step results).
+- Armed visits are sized from `max(confirmedSteps, armedConfirmedSteps)`. `armedConfirmedSteps` is fed only by
+  armed visits' full landings and decays 1/32 a tick.
+- Unarmed visits are sized and fed exactly as before (`min(landed, grant)`, plus a clamp to the unarmed cap,
+  which is redundant now that arming is decided before the grant).
+- So a loop owner that stops enforcing gets the clamped cap on its very next grant. Astra's option 1, with the
+  signal moved before `getSteps()` per the review of the first draft, which armed after the grant and left one
+  oversized unarmed visit after a switch-off.
+
+`HeadlessBudgetCheck` (71):
+- the Sim can arm visits;
+- the old clamp reproduces the D5 trace's 34-visit credit-only streak;
+- armed gives 3.17M vs 6.1k iterations over 200 ticks at 5 ms, streak 0, worst tick 5.1 ms;
+- the first unarmed visit after an armed spell is cold;
+- a promise after the grant arms nothing.
+
+Pre-publish checks (2026-12-04):
+- `aRestoredTaskIsReportedToTheNetworkOnce` was red since 0.12.6 because of its fixture, not the code: the planted task
+  (4 cakes from 3 wheat) cannot step, so RS 2.0.9 throws in `calculateIterationInputs` and removes it before the test
+  looks. It now restores `jobWaitingForGlass()` and also checks the Controller holds exactly that one task. Passes.
+- New gametest `aLinkThatFillsBeforeExecuteIsOwedTheRest`: a linked chest fills between SIMULATE and EXECUTE; the 3 it
+  cannot take are owed (not voided, not doubled), arrive once there is room even with the card gone, and a second
+  retry changes nothing. `WirelessDeliveries.pendingCount(BlockPos)` added for it. 54/54 gametests pass.
+- Mod description said "anywhere from 1x1x1"; the smallest structure is 3x3x4.
+
+## 0.12.11
+
+**The budget now says when each visit should end** (`BudgetedStepBehavior.visitDeadlineNanos()`, backed by
+`CraftingBudget.visitDeadline()`): the visit's start plus its grant at the learned price per step, or
+`Long.MAX_VALUE` when no deadline applies (budget off, outside a tick, visit denied). Refined Storage never
+calls it. It is for rstweaks' batched stepping, which prices a grant at the batched cost: a 2026-12-03 trace of
+the C45 burst replay showed the worst visit granted 124,649 steps at 361 ns, doing 65,536 iterations in 64
+batches in 17 ms, then running 58,262 ordinary steps at ~6 us after rstweaks' per-tick batch allowance ran
+out -- 346 ms of a 364 ms tick, 318 ms past the deadline. rstweaks now ends such a visit once this deadline
+has passed. Grants and learning are unchanged; new headless check
+`theVisitDeadlineIsTheGrantAtTheLearnedPrice`.
+
 ## 0.12.10
 
 **Hidden sub-patterns no longer halve the budget.** 0.12.9 priced a step as all visit time over the

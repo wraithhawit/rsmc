@@ -8,8 +8,8 @@ modId="${mod_id}"
 version="${mod_version}"
 displayName="${mod_name}"
 description='''
-A crafting structure for Refined Storage. Build a solid box of CPU and pattern
-storage blocks, anywhere from 1x1x1 to 16x16x16, and it crafts as one machine --
+A crafting structure for Refined Storage. Build a box of frame, casing, CPU and
+pattern storage blocks, anywhere from 3x3x4 to 16x16x16, and it crafts as one machine --
 far faster than a wall of autocrafters, and in one shape instead of a hundred
 blocks. Accelerates crafting patterns; processing patterns still want an ordinary
 pattern provider beside the machine.

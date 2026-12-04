@@ -100,6 +100,17 @@ public final class WirelessDeliveries extends SavedData {
         return n;
     }
 
+    /** For gametests: the owed item count for one crafter (tests share a level, so the total is not theirs). */
+    public int pendingCount(final BlockPos crafter) {
+        int n = 0;
+        for (final Pending p : pending) {
+            if (p.crafter.equals(crafter)) {
+                n += p.stack.getCount();
+            }
+        }
+        return n;
+    }
+
     /** For gametests: a fresh instance read back from what {@link #save} wrote. */
     public static WirelessDeliveries reload(final CompoundTag tag, final HolderLookup.Provider registries) {
         return load(tag, registries);

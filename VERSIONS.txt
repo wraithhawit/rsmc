@@ -8,6 +8,16 @@ gets an entry in each.
 The rule is adopted from rstweaks, where it was learned the hard way: versions 0.2.18
 through 0.2.46 of that mod were never written down and the detail is unrecoverable.
 
+0.12.12
+-------
+  CREDIT DRAIN FIX - with rstweaks enforcing the visit deadline, a batch's full landing counts towards
+  grant growth (was clamped to the visit's grant: at 5 ms grants stuck at ~25 while credits drained).
+
+0.12.11
+-------
+  VISIT DEADLINE - BudgetedStepBehavior.visitDeadlineNanos(): start + grant at the learned price, so rstweaks
+  batching can end a visit whose unbatched remainder would run past the tick.
+
 0.12.10
 -------
   HIDDEN SUB-PATTERNS DON'T HALVE THE BUDGET - price steps from the visits whose output landed; 0.12.9 also

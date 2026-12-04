@@ -429,6 +429,59 @@ public final class WirelessCardGameTests {
         helper.succeed();
     }
 
+    /**
+     * The handoff the save test skips: a link that fills up between SIMULATE and EXECUTE. RS has
+     * already taken the inputs, so what the link cannot take must be owed (not voided, not doubled),
+     * then arrive once there is room -- even with the card gone -- and a later retry changes nothing.
+     */
+    @GameTest(template = "empty8", timeoutTicks = 40)
+    public static void aLinkThatFillsBeforeExecuteIsOwedTheRest(final GameTestHelper helper) {
+        final Rig rig = rig(helper, true, DistributionMode.FILL_IN_ORDER, CHEST_A);
+        final Container chest = (Container) helper.getBlockEntity(CHEST_A);
+        final ItemStack named = new ItemStack(Items.IRON_INGOT, 1);
+        named.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+            net.minecraft.network.chat.Component.literal("owed"));
+        // Room for exactly 5 named ingots: slot 0 holds 59 of them, every other slot is full of dirt.
+        chest.setItem(0, named.copyWithCount(59));
+        for (int i = 1; i < chest.getContainerSize(); i++) {
+            chest.setItem(i, new ItemStack(Items.DIRT, 64));
+        }
+        final List<ResourceAmount> inputs = List.of(new ResourceAmount(ItemResource.ofItemStack(named), 5));
+        if (rig.sink().accept(inputs, Action.SIMULATE) != ExternalPatternSink.Result.ACCEPTED) {
+            helper.fail("simulate refused 5 named ingots with room for 5");
+            return;
+        }
+        // Something else fills three of those five spaces before the EXECUTE.
+        chest.setItem(0, named.copyWithCount(62));
+        if (rig.sink().accept(inputs, Action.EXECUTE) != ExternalPatternSink.Result.ACCEPTED) {
+            helper.fail("execute refused after an accepted simulate (RS would void the inputs)");
+            return;
+        }
+        final WirelessDeliveries queue = WirelessDeliveries.get(helper.getLevel());
+        final int owed = queue.pendingCount(rig.crafter());
+        if (chest.getItem(0).getCount() != 64 || owed != 3) {
+            helper.fail("after execute: slot 0 has " + chest.getItem(0).getCount() + " (want 64), owed " + owed
+                + " (want 3)");
+            return;
+        }
+        // The card goes away; three spaces free up; two retries.
+        helper.setBlock(CRAFTER, net.minecraft.world.level.block.Blocks.AIR);
+        chest.setItem(0, named.copyWithCount(61));
+        queue.retryNow(helper.getLevel());
+        final int afterFirst = chest.getItem(0).getCount();
+        final int owedAfterFirst = queue.pendingCount(rig.crafter());
+        queue.retryNow(helper.getLevel());
+        final int afterSecond = chest.getItem(0).getCount();
+        if (afterFirst != 64 || owedAfterFirst != 0 || afterSecond != 64 || queue.pendingCount(rig.crafter()) != 0
+            || !chest.getItem(0).has(net.minecraft.core.component.DataComponents.CUSTOM_NAME)
+            || count(helper, CHEST_A, Items.IRON_INGOT) != 64) {
+            helper.fail("retries: slot 0 " + afterFirst + " then " + afterSecond + " (want 64, 64), owed "
+                + owedAfterFirst + " then " + queue.pendingCount(rig.crafter()) + " (want 0, 0)");
+            return;
+        }
+        helper.succeed();
+    }
+
     /** One batch per block: the first step goes whole into A, the second whole into B, then A again. */
     @GameTest(template = "empty8", timeoutTicks = 40)
     public static void batchPerBlockCyclesThroughTheLinks(final GameTestHelper helper) {

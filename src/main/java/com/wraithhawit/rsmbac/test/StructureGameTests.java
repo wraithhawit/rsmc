@@ -1758,7 +1758,11 @@ public final class StructureGameTests {
                 helper.fail("no ControllerBlockEntity at " + controllerPos);
                 return;
             }
-            final TaskSnapshot planted = plantedTask();
+            // A job waiting on an external machine, so it stays on the network for the whole test.
+            // plantedTask() (4 cakes from 3 wheat) cannot step: RS 2.0.9 throws in
+            // calculateIterationInputs and REMOVES it, so the old version of this test saw 0
+            // statuses and failed for a reason that had nothing to do with restoring tasks.
+            final TaskSnapshot planted = jobWaitingForGlass();
             controller.node().addTask(new TaskImpl(planted));
 
             final HolderLookup.Provider registries = helper.getLevel().registryAccess();
@@ -1811,6 +1815,15 @@ public final class StructureGameTests {
                 final List<TaskStatus> statuses = network
                     .getComponent(AutocraftingNetworkComponent.class)
                     .getStatuses();
+                final long held = after.runningTasks().stream()
+                    .filter(task -> task.getId().equals(planted.id()))
+                    .count();
+                if (held != 1L || after.runningTasks().size() != 1) {
+                    helper.fail("the restored Controller holds " + after.runningTasks().size()
+                        + " task(s), " + held + " of them the saved job " + planted.id()
+                        + " -- the save lost or duplicated it");
+                    return;
+                }
                 if (statuses.size() != 1) {
                     helper.fail("the network reports " + statuses.size() + " statuses for 1"
                         + " restored job. More than one is the Duplicate key crash: the"

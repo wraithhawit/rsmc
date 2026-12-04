@@ -55,6 +55,9 @@ public final class HeadlessBudgetCheck {
         aRandomWalkOfCostsStaysBounded();
         manyJobsWithOneSlowVisitDoNotSpiral();
         aSubPatternWhoseOutputStaysInTheTaskDoesNotHalveTheBudget();
+        theVisitDeadlineIsTheGrantAtTheLearnedPrice();
+        aDeadlineBoundedBatchIsConfirmedInFull();
+        enforcementSwitchedOffFallsBackToTheClampedEvidence();
 
         System.out.printf("budget checks: %d%n", checks);
         if (FAILURES.isEmpty()) {
@@ -105,6 +108,11 @@ public final class HeadlessBudgetCheck {
         long worst;
         /** RS's own work per visit, outside any grant: task bookkeeping, the next lookup. */
         long overhead = 2 * US;
+        /** Act as rstweaks 0.22.24+ batching does: ask for the visit deadline and end the visit at it. */
+        boolean armed;
+        /** Credit-only visits in a row for the first job, and the longest such streak. */
+        int creditStreak;
+        int longestCreditStreak;
 
         Sim(final long budgetNanos, final int rate) {
             this.budgetNanos = budgetNanos;
@@ -130,10 +138,20 @@ public final class HeadlessBudgetCheck {
                     continue;
                 }
                 this.perIteration.put(job.output, job.per);
+                if (this.armed) {
+                    this.budget.armNextVisit();
+                }
                 final int grant = this.budget.grant(job.key, this.clock, this.rate, this);
                 job.stepsGranted += grant;
+                final long visitDeadline = this.armed ? this.budget.visitDeadline() : Long.MAX_VALUE;
+                final long doneBefore = job.done;
+                boolean credited = false;
                 for (int i = 0; i < grant; i++) {
+                    if (i > 0 && this.clock >= visitDeadline) {
+                        break;
+                    }
                     if (job.credits > 0L) {
+                        credited = true;
                         job.credits--;
                         this.clock += 10L;
                         continue;
@@ -155,6 +173,13 @@ public final class HeadlessBudgetCheck {
                     }
                 }
                 this.clock += this.overhead + job.extra;
+                if (job == jobs.get(0) && grant > 0) {
+                    if (credited && job.done == doneBefore) {
+                        this.longestCreditStreak = Math.max(this.longestCreditStreak, ++this.creditStreak);
+                    } else {
+                        this.creditStreak = 0;
+                    }
+                }
             }
             this.budget.close(this.clock, this);
             final long took = this.clock - start;
@@ -596,6 +621,86 @@ public final class HeadlessBudgetCheck {
             expect("a hidden sub-pattern at " + ms(budget) + ": worst tick " + ms(max),
                 max <= budget + budget / 2 + 2 * sim.overhead);
         }
+    }
+
+    /**
+     * The D5 credit drain (2026-12-03): at 5 ms a 1,024-iteration batch confirmed only its 25-step
+     * grant, credits drained 25 a tick, and batching ran barely faster than plain stepping. With the
+     * visit bounded by its deadline the landing counts in full.
+     */
+    private static void aDeadlineBoundedBatchIsConfirmedInFull() {
+        final long[] done = new long[2];
+        final long[] worst = new long[2];
+        final int[] streak = new int[2];
+        for (int armed = 0; armed < 2; armed++) {
+            final Sim sim = new Sim(5 * MS, MAXED);
+            sim.armed = armed == 1;
+            final List<Job> one = jobs(1, 1_000_000_000L, 6 * US);   // an ordinary step: ~6us
+            one.get(0).batch = 1024L;                                 // a batch: ~51 steps' time
+            sim.ticks(one, 20);                                       // warm up
+            final long before = one.get(0).done;
+            sim.longestCreditStreak = 0;
+            sim.worst = 0L;
+            sim.ticks(one, 200);
+            done[armed] = one.get(0).done - before;
+            worst[armed] = sim.worst;
+            streak[armed] = sim.longestCreditStreak;
+        }
+        expect("unbounded (old clamp): the credit drain is reproduced -- long credit-only streaks ("
+            + streak[0] + " visits)", streak[0] >= 10);
+        expect("deadline-bounded: at least 5x the iterations at 5 ms (" + done[1] + " vs " + done[0] + ")",
+            done[1] >= 5 * done[0]);
+        expect("deadline-bounded: credit-only streaks stay short (" + streak[1] + ")", streak[1] <= 2);
+        expect("deadline-bounded: the worst tick stays near the budget (" + ms(worst[1]) + ")",
+            worst[1] <= 5 * MS + 2 * MS);
+    }
+
+    /** Growth earned under enforced deadlines must not outlive the enforcement (Astra, 2026-12-03). */
+    private static void enforcementSwitchedOffFallsBackToTheClampedEvidence() {
+        final Sim sim = new Sim(5 * MS, MAXED);
+        sim.armed = true;
+        final List<Job> one = jobs(1, 1_000_000_000L, 6 * US);
+        one.get(0).batch = 1024L;
+        sim.ticks(one, 60);
+        final long armedGrant = sim.budget.telemetry().maxGrant();
+        sim.armed = false;
+        sim.tick(one);
+        final long firstOff = sim.budget.telemetry().maxGrant();
+        final long cold = CraftingBudget.coldGrant(5 * MS);
+        expect("with deadlines enforced the grant grew (" + armedGrant + ")", armedGrant > 100L * cold);
+        expect("the very first visit without the promise is sized cold, like 0.12.11 (" + firstOff
+            + ", cold " + cold + ")", firstOff <= cold);
+        // A promise after the grant (the 0.12.11 / rstweaks 0.22.24 order) arms nothing.
+        final CraftingBudget late = new CraftingBudget();
+        late.open(0L, 5 * MS);
+        late.grant("p", 1L, MAXED, CraftingBudget.OutputGauge.NONE);
+        late.armNextVisit();
+        expect("a promise made after the grant does not arm the visit already granted", !late.visitArmed());
+        late.close(2L, CraftingBudget.OutputGauge.NONE);
+        expect("and a closed tick forgets an unused promise", !late.visitArmed());
+    }
+
+    private static void theVisitDeadlineIsTheGrantAtTheLearnedPrice() {
+        final CraftingBudget budget = new CraftingBudget();
+        expect("no tick open: no visit deadline", budget.visitDeadline() == Long.MAX_VALUE);
+        budget.open(1_000L, 45 * MS);
+        final int grant = budget.grant("p", 2_000L, MAXED, CraftingBudget.OutputGauge.NONE);
+        final long expected = 2_000L + grant * CraftingBudget.COLD_NANOS_PER_STEP;
+        expect("a granted visit's deadline is its start plus the grant at the learned price ("
+            + budget.visitDeadline() + " vs " + expected + ")", budget.visitDeadline() == expected);
+        expect("the cold visit deadline fits inside the tick budget",
+            budget.visitDeadline() <= 1_000L + 45 * MS + CraftingBudget.COLD_NANOS_PER_STEP);
+        budget.close(3_000L, CraftingBudget.OutputGauge.NONE);
+        expect("a closed tick has no visit deadline", budget.visitDeadline() == Long.MAX_VALUE);
+        budget.open(10_000L, 45 * MS);
+        final int late = budget.grant("p", 10_000L + 46 * MS, MAXED, CraftingBudget.OutputGauge.NONE);
+        expect("a visit denied after the tick deadline has no visit deadline (grant " + late + ")",
+            late == 0 && budget.visitDeadline() == Long.MAX_VALUE);
+        budget.close(10_000L + 47 * MS, CraftingBudget.OutputGauge.NONE);
+        budget.open(0L, 0L);
+        budget.grant("p", 1L, MAXED, CraftingBudget.OutputGauge.NONE);
+        expect("a disabled budget sets no visit deadline", budget.visitDeadline() == Long.MAX_VALUE);
+        budget.close(2L, CraftingBudget.OutputGauge.NONE);
     }
 
     private static void expect(final String what, final boolean ok) {
