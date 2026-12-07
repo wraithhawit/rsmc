@@ -148,6 +148,11 @@ public class ControllerBlock extends Block implements EntityBlock, StructureBloc
     protected void onRemove(final BlockState state, final Level level, final BlockPos pos,
                             final BlockState newState, final boolean movedByPiston) {
         super.onRemove(state, level, pos, newState, movedByPiston);
+        // The block itself is gone (not an unload, not a rebuild): its jobs go with it, as a stock
+        // RS autocrafter's do. After super, whose block entity removal has just frozen them.
+        if (!state.is(newState.getBlock()) && level.getServer() != null) {
+            TaskJournal.get(level.getServer()).remove(level.dimension(), pos);
+        }
         StructureChanges.bump();
     }
 }

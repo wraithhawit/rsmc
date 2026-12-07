@@ -247,6 +247,10 @@ public class ControllerBlockEntity extends BlockEntity {
         if (currentLevel == null || currentLevel.isClientSide()) {
             return;
         }
+        if (this.journalIdUnsaved) {
+            this.journalIdUnsaved = false;
+            this.setChanged();
+        }
         this.installStepBehavior();
         this.outputs.bind(this.node.getNetwork());
         // The tick's deadline starts here, immediately before doWork, and every grant RS asks for
@@ -261,7 +265,6 @@ public class ControllerBlockEntity extends BlockEntity {
             this.budget.close(System.nanoTime(), this.outputs);
             this.outputs.unbind();
         }
-        this.markTaskProgress();
         // Every tick, and deliberately not part of the refresh above.
         //
         // Handing patterns over used to happen only inside refreshStateOccasionally, so it inherited
@@ -486,6 +489,7 @@ public class ControllerBlockEntity extends BlockEntity {
         this.containerProvider.initialize(currentLevel, null);
         this.joinedNetwork = true;
         this.builtCapacity = capacity;
+        this.setChanged();
         // The new node holds nothing, so everything has to be pushed into it again.
         StructurePatterns.of(currentLevel, this.worldPosition).markAllDirty();
     }
@@ -565,6 +569,14 @@ public class ControllerBlockEntity extends BlockEntity {
      */
     void adoptTasks(final List<Task> tasks) {
         this.pendingTasks.addAll(tasks);
+    }
+
+    /** {@link #adoptTasks} for a rebuild: same journal entry, and the carried list is authoritative. */
+    void adoptHandoff(final List<Task> tasks, final java.util.UUID id, @Nullable final ListTag legacy) {
+        this.adoptTasks(tasks);
+        this.journalId = id;
+        this.legacyTasks = legacy == null ? null : legacy.copy();
+        this.handedOff = true;
     }
 
     /**
@@ -752,7 +764,7 @@ public class ControllerBlockEntity extends BlockEntity {
                 if (fresh instanceof ControllerBlockEntity controller) {
                     // Before setBlockEntity, so the jobs are already aboard the first time anything
                     // ticks or looks at the new node.
-                    controller.adoptTasks(carried);
+                    controller.adoptHandoff(carried, this.journalId, this.legacyTasks);
                 }
                 if (fresh != null) {
                     currentLevel.setBlockEntity(fresh);
@@ -834,44 +846,75 @@ public class ControllerBlockEntity extends BlockEntity {
             this.energyStored(), this.node.getEnergyUsage());
     }
 
-    /** Where the running jobs are written. RS's autocrafter spells it the same way. */
+    /**
+     * Where jobs were written up to 0.12.12, in this block's own NBT. Read once, to migrate a world;
+     * written back unchanged until the {@link TaskJournal} has saved them, so a rolling chunk save
+     * before the first full save cannot erase the only copy. See {@link TaskJournal} for why jobs no
+     * longer live in the chunk.
+     */
     private static final String TAG_TASKS = "tasks";
 
-    /**
-     * How many tasks were running the last time the chunk was told it had changed.
-     *
-     * <p>Only so an idle Controller can tell that it is idle in one comparison. See
-     * {@link #markTaskProgress}.
-     */
-    private int markedTaskCount;
+    /** This Controller's key into the {@link TaskJournal}; fixed for the life of the block. */
+    private static final String TAG_JOURNAL_ID = "journal_id";
+
+    private java.util.UUID journalId = java.util.UUID.randomUUID();
 
     /**
-     * Keeps the chunk dirty while a job is running, so the job is actually written to disk.
-     *
-     * <p><strong>{@link #saveAdditional} is not enough on its own.</strong> Even a full flush at
-     * shutdown writes only chunks whose unsaved flag is set -- {@code ChunkMap.save} returns early
-     * on {@code !chunk.isUnsaved()} -- so a block entity that never says it changed keeps whatever
-     * the last write happened to contain. Refined Storage's autocrafter never says it either and
-     * gets away with it, because pushing items around dirties its chunk for it; a Controller
-     * crafting into somebody else's machine can go a whole job without touching its own chunk.
-     *
-     * <p>Every tick rather than on a change of task count, because the count is not what needs
-     * saving -- progress is. Marking only when a job starts and ends means the disk holds whatever
-     * progress the last autosave caught, and a quit twenty minutes later rolls the job back to
-     * there. A chunk lookup and a boolean, next to the crafting engine that just ran, is not a cost
-     * worth taking that for.
-     *
-     * <p>An idle Controller does not touch the chunk at all, which is what the remembered count is
-     * for: it is also what lets the tick where the last task finishes still mark, so the finished
-     * job is not resurrected by a stale save.
+     * The id above is not in this block's saved NBT yet (a world from before 0.12.13). Nothing dirties
+     * the chunk every tick any more, so without this the id would never be written, every load would
+     * draw a new one, and no load would ever find its own journal entry. Marked on the first tick, not
+     * while the chunk is still loading.
      */
-    private void markTaskProgress() {
-        final int running = this.runningTasks().size();
-        if (running == 0 && this.markedTaskCount == 0) {
+    private boolean journalIdUnsaved;
+
+    /** The pre-0.12.13 jobs this block loaded with, kept until the journal has saved them. */
+    @Nullable
+    private ListTag legacyTasks;
+
+    /** Whether this block entity has taken its jobs from the journal (once, on joining the level). */
+    private boolean journalRestored;
+
+    /**
+     * Set by {@link #requestRecreate}: the jobs were handed over by the block entity this one
+     * replaces, and that hand-over is the answer even when it is empty.
+     */
+    private boolean handedOff;
+
+    public java.util.UUID journalId() {
+        return this.journalId;
+    }
+
+    /**
+     * Takes this Controller's jobs from the {@link TaskJournal} and registers it there, before any
+     * network join, so a restored job is aboard the node RS is about to be handed (see
+     * {@link #pendingTasks}) and listening from the first tick (see {@link #savedCapacity}).
+     */
+    private void restoreFromJournal() {
+        final Level currentLevel = this.level;
+        if (this.journalRestored || currentLevel == null || currentLevel.isClientSide()
+            || currentLevel.getServer() == null) {
             return;
         }
-        this.markedTaskCount = running;
-        this.setChanged();
+        this.journalRestored = true;
+        final TaskJournal journal = TaskJournal.get(currentLevel.getServer());
+        if (!this.handedOff) {
+            final TaskJournal.Restored saved = journal.restore(this);
+            if (saved != null) {
+                // The journal's answer is the one that runs, even when empty. The chunk's pre-0.12.13
+                // copy is only dropped once the journal FILE is known to hold this Controller: until
+                // then it is the only copy a crash could recover.
+                this.pendingTasks.addAll(saved.tasks());
+                if (saved.onDisk()) {
+                    if (this.legacyTasks != null) {
+                        this.legacyTasks = null;
+                        this.journalIdUnsaved = true; // marks the chunk on the first tick
+                    }
+                }
+            } else if (this.legacyTasks != null) {
+                this.pendingTasks.addAll(TaskPersistence.decodeAll(this.legacyTasks));
+            }
+        }
+        journal.register(this);
     }
 
     /** Where the size the node was last built at is written. See {@link #savedCapacity}. */
@@ -921,9 +964,9 @@ public class ControllerBlockEntity extends BlockEntity {
     @Override
     protected void saveAdditional(final CompoundTag tag, final Provider registries) {
         super.saveAdditional(tag, registries);
-        final ListTag tasks = TaskPersistence.encodeAll(this.runningTasks());
-        if (!tasks.isEmpty()) {
-            tag.put(TAG_TASKS, tasks);
+        tag.putUUID(TAG_JOURNAL_ID, this.journalId);
+        if (this.legacyTasks != null) {
+            tag.put(TAG_TASKS, this.legacyTasks.copy());
         }
         // builtCapacity once a node has been built; otherwise whatever was loaded and not used yet,
         // so a block entity saved before it ever reaches a level does not forget its guess.
@@ -950,11 +993,24 @@ public class ControllerBlockEntity extends BlockEntity {
     @Override
     protected void loadAdditional(final CompoundTag tag, final Provider registries) {
         super.loadAdditional(tag, registries);
-        if (tag.contains(TAG_TASKS, Tag.TAG_LIST)) {
-            this.adoptTasks(
-                TaskPersistence.decodeAll(tag.getList(TAG_TASKS, Tag.TAG_COMPOUND)));
-            this.markedTaskCount = this.runningTasks().size();
+        if (this.journalRestored) {
+            // NBT applied to a Controller already in the level and registered: /clone and /data merge
+            // do this after placement. Its journal id stays the one it registered under (or a job
+            // started here would not find its entry after a restart), and jobs in that NBT belong to
+            // wherever it came from.
+            this.savedCapacity = tag.getInt(TAG_CAPACITY);
+            return;
         }
+        if (tag.hasUUID(TAG_JOURNAL_ID)) {
+            this.journalId = tag.getUUID(TAG_JOURNAL_ID);
+            this.journalIdUnsaved = false;
+        } else {
+            this.journalIdUnsaved = true;
+        }
+        // Not decoded here: the journal, read when this block joins the level, is the answer, and
+        // these are only used if it has no entry for this Controller (a world from before 0.12.13).
+        this.legacyTasks = tag.contains(TAG_TASKS, Tag.TAG_LIST)
+            ? tag.getList(TAG_TASKS, Tag.TAG_COMPOUND).copy() : null;
         // Read here, used in clearRemoved: a chunk load calls loadAdditional first and clearRemoved
         // once the block entity is being placed into the level, which is the earliest a join can be
         // queued.
@@ -963,6 +1019,11 @@ public class ControllerBlockEntity extends BlockEntity {
 
     @Override
     public void setRemoved() {
+        // Unload, rebuild or break: keep the jobs as they are this instant, for the next full save.
+        // Before the network removal below, though that only detaches the jobs from storage.
+        if (this.journalRestored && this.level != null && this.level.getServer() != null) {
+            TaskJournal.get(this.level.getServer()).freeze(this);
+        }
         super.setRemoved();
         // Not gated on joinedNetwork. The node having a network already proves RS holds our
         // container -- this.node and this.containerProvider are only ever replaced together -- and
@@ -989,6 +1050,7 @@ public class ControllerBlockEntity extends BlockEntity {
         //
         // With a size, joining here is what puts restored jobs on the network as early as RS's and
         // Cable Tiers' own crafters, before any block entity ticks. See savedCapacity.
+        this.restoreFromJournal();
         this.joinAtSavedCapacity();
     }
 
@@ -1028,6 +1090,7 @@ public class ControllerBlockEntity extends BlockEntity {
         // crafter loaded in this tick, and before any of them ticks.
         this.containerProvider.initialize(currentLevel, null);
         this.joinedNetwork = true;
+        // No setChanged: this is the size the chunk was saved with, and the chunk is still loading.
         this.builtCapacity = capacity;
     }
 }

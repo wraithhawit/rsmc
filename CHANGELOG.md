@@ -5,6 +5,73 @@ exact build.
 
 `VERSIONS.txt` is the short form of this file — one or two lines per version. Both are maintained;
 this one carries the reasoning, that one is the index.
+## 0.12.13
+
+**Crash-safe job saving: jobs live in a `TaskJournal`, not the Controller's chunk.**
+
+Found 2026-12-04 by the pre-publish abuse tests (atm10-gt, 16^3, glowstone 4 dust -> 1):
+- kill -9 one tick after `save-all flush` lost exactly that tick's 10,974 crafts;
+- the same kill with crafting stopped before the save was exact;
+- a kill 40 s after a save lost 6.0M glowstone (24M dust) of the 8.0M crafted since.
+
+Why:
+- RS keeps its disks' contents in `refinedstorage_storages`, overworld `SavedData`, written only by full saves.
+- Minecraft 1.21 also saves loaded chunks while running (`processUnloads` -> `saveChunkIfNeeded`, 10 s cooldown per chunk),
+  and an autosave skips a chunk that path wrote under 10 s earlier.
+- A job saved in the chunk therefore reached the disk at a different moment from its storage, in either direction (lost
+  outputs, or replayed ones). Stock RS autocrafters share the mechanism; this structure's speed made it large.
+
+Now (design reviewed by Astra, 20261204-043914):
+- `block/TaskJournal` (`rsmbac_tasks`) is written only when the overworld's data is saved: the same call as RS's storage,
+  no tick in between. Every live Controller's jobs are encoded at that instant.
+- Unload, rebuild and break freeze a Controller's jobs in memory for the next save. Breaking the block removes the entry.
+- Each entry is keyed by dimension + position and carries the Controller's `journal_id` (in its NBT, fixed for the life
+  of the block). A Controller adopts only an entry with its own id, so one placed where another stood inherits nothing.
+  An empty entry is authoritative over stale chunk jobs.
+- Jobs are restored in the first server-side `clearRemoved`, before the network join, as before (0.11.6 first-tick join).
+- A rebuild's hand-over is authoritative even when empty.
+- The chunk keeps only the id and the saved capacity. It is dirtied when the capacity changes, no longer every tick.
+- Migration: a world from before 0.12.13 restores from the chunk's old `tasks` and keeps writing that original copy back
+  until a journal entry for that Controller has been *read from disk* (so after a restart that followed a journal save).
+  The copy is carried through a rebuild (`adoptHandoff`) and through an unload/reload in the same session.
+
+Code review (Astra, 20261204-064441), all fixed before release:
+- A migrating Controller could drop its only on-disk job copy at a rebuild or a same-session reload, before the journal
+  had ever been written. Now the legacy copy is kept as above.
+- No disk acknowledgement: the journal's serializer runs before the file is queued, so "saved" was claimed too early.
+  Removed; only an entry loaded from the file counts.
+- A block entity replaced in place (newcomer's `clearRemoved` before the old one's `setRemoved`) left the old one's jobs
+  unowned. `restore` now takes the previous live owner's current jobs over.
+- `/clone` and `/data merge` apply NBT after placement; that could change a registered Controller's `journal_id` and orphan
+  its entry. NBT loaded after registration no longer touches the id or the jobs.
+
+Residual: a kill *during* a save, between the two files being replaced, can still mix generations.
+
+Gametests (60):
+- `aRunningTaskIsJournalledAndReadBack` replaces the NBT round trip;
+- new `aWorldFromBeforeTheJournalKeepsItsJobs` (also through a same-session reload), `anEmptyJournalEntryBeatsStaleChunkJobs`,
+  `aControllerPlacedWhereOneStoodDoesNotInheritItsJobs`, `aMigratingControllerKeepsItsChunkCopyThroughAResize`,
+  `aControllerReplacedInPlaceHandsOverItsJobs`, `nbtAppliedAfterPlacementKeepsTheJournalId`.
+- The in-place test runs the newcomer's `setLevel` + `clearRemoved` by hand rather than a real swap: RS itself throws
+  ("The removed container should be present in the removed entries") when the old block entity leaves after the
+  newcomer has arrived. Vanilla `setBlock`, `/clone` and structure placement remove the old one first.
+
+**Wireless Autocrafting Card: Cable Tiers sided-input fragments are refused too.**
+
+Found 2026-12-05 by the card's pre-release tests (atm10-gt, `testkit/tools/cardtests/ct_sided.py`, Astra
+20261205-161813): with a sided-input pattern whose inputs go to the face touching the carded Cable Tiers autocrafter
+(or have no side, which falls back to that face), Cable Tiers calls the sink once per entry with a one-element set.
+The card only refused a step equal to a whole sided pattern, so each fragment passed; in round robin one step's clay
+went to block 1 and its sand to block 2. (Pattern slot N refused already, fill in order was unaffected, one item per
+block logged its refusal every tick.) `cableTiersWouldSplit` now also refuses a one-element step that equals one sided
+entry; Cable Tiers ranks REJECTED first, so the whole step waits and is logged. Side effect, on the safe side: an
+ordinary one-input pattern in the same autocrafter whose input equals a sided entry exactly is refused as well.
+Design checked by Astra (20261205-162505).
+
+Gametests (68): `WirelessCardReleaseGameTests` adds 8 card checks (same-tick steps against full links, fill-in-order
+re-check, owed items dropped once after a minute, pattern slot with items that carry data, a card linked in another
+dimension, lock-until-empty, GUI slot rules, linking as a player).
+
 ## 0.12.12
 
 **Credit drain fixed: a deadline-bounded visit's batch counts in full towards later grants.** D5 trace

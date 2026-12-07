@@ -8,6 +8,16 @@ gets an entry in each.
 The rule is adopted from rstweaks, where it was learned the hard way: versions 0.2.18
 through 0.2.46 of that mod were never written down and the detail is unrecoverable.
 
+0.12.13
+-------
+Crafting jobs are saved in a TaskJournal (rsmbac_tasks, overworld data, written with Refined
+Storage's own storage data) instead of the Controller's chunk, so a crash no longer restores jobs
+and storage from different moments (a kill 40 s after a save had lost 6M crafts). Old worlds migrate.
+Review fixes (Astra): the migration copy survives a rebuild or reload until the journal file holds it,
+an in-place replaced Controller hands its jobs over, /clone no longer changes a registered journal id.
+Wireless card: a Cable Tiers sided-input step that arrives one input at a time is refused
+(round robin had split one step across two linked blocks).
+
 0.12.12
 -------
   CREDIT DRAIN FIX - with rstweaks enforcing the visit deadline, a batch's full landing counts towards

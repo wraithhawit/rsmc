@@ -189,8 +189,9 @@ final class WirelessCardSink implements PlatformPatternProviderExternalPatternSi
             inputs.add(new DistributionMode.Input<>(item, amount.amount()));
         }
         if (cableTiersWouldSplit(resources)) {
-            refuse(explain, "a Cable Tiers sided-input pattern in this autocrafter matches this step, so Cable"
-                + " Tiers would split it into single inputs; clear its sides or use an autocrafter without a card");
+            refuse(explain, "a Cable Tiers sided-input pattern in this autocrafter matches this step (or this one input"
+                + " of it), so Cable Tiers would send its inputs one at a time; clear its sides or use an"
+                + " autocrafter without a card");
             return null;
         }
         if (anotherAutocrafterFacesTheSameBlock()) {
@@ -535,7 +536,8 @@ final class WirelessCardSink implements PlatformPatternProviderExternalPatternSi
      * the autocrafter carries a sided-input state whose assigned resources add up to exactly this
      * step's inputs (TieredAutocrafterBlockEntity.findSidedInputPatternState, Cable Tiers 0.6.15).
      * Cable Tiers' pattern grid puts an EMPTY state on every processing pattern; an empty one never
-     * matches, so only patterns with real side assignments count. (0.12.0 refused any pattern that
+     * matches, so only patterns with real side assignments count. On that path Cable Tiers then calls
+     * the sink once per entry with a one-element set, so a step that equals one entry is refused too. (0.12.0 refused any pattern that
      * merely carried the component, which with Cable Tiers installed was every pattern.)
      *
      * <p>Read reflectively so rsmbac has no compile dependency on Cable Tiers: the state is a record
@@ -572,6 +574,13 @@ final class WirelessCardSink implements PlatformPatternProviderExternalPatternSi
                     final Object sidedAmount = optional.get();
                     final ResourceAmount amount =
                         (ResourceAmount) sidedAmount.getClass().getMethod("resource").invoke(sidedAmount);
+                    // Cable Tiers' sided path sends each entry on its own, as Set.of(entry): a step that
+                    // is exactly one entry is a fragment of a split step (round robin sent clay and sand
+                    // of one step to two machines, atm10-gt 2026-12-05). May also refuse an ordinary
+                    // one-input step of the same amount; that is the safe side.
+                    if (resources.size() == 1 && resources.contains(amount)) {
+                        return true;
+                    }
                     sided.merge(amount.resource(), amount.amount(), Long::sum);
                 }
                 if (sided.equals(step)) {

@@ -38,6 +38,8 @@ import com.refinedmods.refinedstorage.common.autocrafting.patterngrid.PatternTyp
 import com.refinedmods.refinedstorage.common.content.DataComponents;
 import com.refinedmods.refinedstorage.common.support.resource.ItemResource;
 import com.wraithhawit.rsmbac.block.ControllerBlockEntity;
+import com.wraithhawit.rsmbac.block.TaskJournal;
+import com.wraithhawit.rsmbac.block.TaskPersistence;
 import com.wraithhawit.rsmbac.structure.BudgetedStepBehavior;
 import com.wraithhawit.rsmbac.structure.CraftingBudget;
 import com.wraithhawit.rsmbac.structure.StructureStepBehavior;
@@ -1551,7 +1553,7 @@ public final class StructureGameTests {
      * is a job that will never finish and a stack that no longer exists anywhere.
      */
     @GameTest(template = "empty8", timeoutTicks = 200)
-    public static void aRunningTaskIsWrittenToNbtAndReadBack(final GameTestHelper helper) {
+    public static void aRunningTaskIsJournalledAndReadBack(final GameTestHelper helper) {
         buildShellSized(helper, 2, 2, 4);
         helper.setBlock(new BlockPos(1, 1, 1), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
         helper.setBlock(new BlockPos(1, 1, 2), RsmcBlocks.PATTERN_STORAGE.get());
@@ -1574,28 +1576,25 @@ public final class StructureGameTests {
             controller.node().addTask(new TaskImpl(planted));
 
             final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            // 0.12.13: jobs live in the TaskJournal, not the chunk (see TaskJournal for the crash
+            // that made the chunk the wrong place). The Controller's own NBT keeps only its id.
             final CompoundTag saved = controller.saveWithFullMetadata(registries);
-            if (!saved.contains("tasks")) {
-                helper.fail("the Controller saved no tasks tag with a task running -- either"
-                    + " saveAdditional is not writing one, or TaskPersistence could not reach"
-                    + " Refined Storage's encoder (see the log for which)");
+            if (saved.contains("tasks")) {
+                helper.fail("the Controller still writes its jobs into its chunk, where a rolling chunk"
+                    + " save can put them ahead of the storage they came from");
                 return;
             }
-
-            final BlockPos absolute = helper.absolutePos(controllerPos);
-            final BlockState state = helper.getBlockState(controllerPos);
-            final BlockEntity reloaded = RsmcBlockEntities.CONTROLLER.get().create(absolute, state);
-            if (reloaded == null) {
-                helper.fail("could not build a second Controller block entity to load into");
+            final List<Task> journalled = TaskJournal.get(helper.getLevel().getServer())
+                .roundTrip(registries)
+                .tasksFor(helper.getLevel().dimension(), helper.absolutePos(controllerPos),
+                    controller.journalId());
+            if (journalled == null) {
+                helper.fail("the journal, written and read back, has no entry for this Controller --"
+                    + " either it never registered or TaskPersistence could not reach Refined"
+                    + " Storage's encoder (see the log for which)");
                 return;
             }
-            reloaded.loadWithComponents(saved, registries);
-            if (!(reloaded instanceof ControllerBlockEntity restored)) {
-                helper.fail("the Controller block entity type built a " + reloaded.getClass());
-                return;
-            }
-
-            final List<Task> tasks = restored.runningTasks();
+            final List<Task> tasks = journalled;
             if (tasks.size() != 1) {
                 helper.fail("saved 1 task and read back " + tasks.size());
                 return;
@@ -1625,6 +1624,232 @@ public final class StructureGameTests {
             if (snapshot.patterns().size() != 1 || snapshot.state() != TaskState.RUNNING) {
                 helper.fail("the task came back with " + snapshot.patterns().size()
                     + " pattern(s) in state " + snapshot.state() + ", expected 1 and RUNNING");
+                return;
+            }
+            helper.succeed();
+        });
+    }
+
+    /** Reloads the Controller at {@code controllerPos} from {@code saved}, by hand, as a chunk load would. */
+    @Nullable
+    private static ControllerBlockEntity reloadController(final GameTestHelper helper, final BlockPos controllerPos,
+                                                          @Nullable final CompoundTag saved) {
+        final BlockPos absolute = helper.absolutePos(controllerPos);
+        final BlockState state = helper.getBlockState(controllerPos);
+        helper.getLevel().removeBlockEntity(absolute);
+        final BlockEntity fresh = RsmcBlockEntities.CONTROLLER.get().create(absolute, state);
+        if (!(fresh instanceof ControllerBlockEntity controller)) {
+            return null;
+        }
+        if (saved != null) {
+            controller.loadWithComponents(saved, helper.getLevel().registryAccess());
+        }
+        helper.getLevel().setBlockEntity(controller);
+        return controller;
+    }
+
+    /** Builds the 2x2x4 shell the persistence tests use and runs {@code then} once its Controller is up. */
+    private static void persistenceRig(final GameTestHelper helper,
+                                       final java.util.function.BiConsumer<BlockPos, ControllerBlockEntity> then) {
+        buildShellSized(helper, 2, 2, 4);
+        helper.setBlock(new BlockPos(1, 1, 1), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
+        helper.setBlock(new BlockPos(1, 1, 2), RsmcBlocks.PATTERN_STORAGE.get());
+        helper.setBlock(new BlockPos(1, 1, 3), RsmcBlocks.CPUS.get(CpuTier.ONE_X).get());
+        final BlockPos controllerPos = controllerPos(helper);
+        if (controllerPos == null) {
+            helper.fail("the test shell did not place a Controller");
+            return;
+        }
+        helper.runAfterDelay(60L, () -> {
+            if (!(helper.getBlockEntity(controllerPos) instanceof ControllerBlockEntity controller)) {
+                helper.fail("no ControllerBlockEntity at " + controllerPos);
+                return;
+            }
+            then.accept(controllerPos, controller);
+        });
+    }
+
+    /**
+     * A world saved before 0.12.13 has its jobs in the Controller's NBT and no journal entry for it.
+     * They are restored from there, and written back to the chunk until the journal has saved them,
+     * so a rolling chunk save in between cannot erase the only copy.
+     */
+    @GameTest(template = "empty8", timeoutTicks = 200)
+    public static void aWorldFromBeforeTheJournalKeepsItsJobs(final GameTestHelper helper) {
+        persistenceRig(helper, (controllerPos, controller) -> {
+            final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            final TaskSnapshot planted = jobWaitingForGlass();
+            final CompoundTag legacy = controller.saveWithFullMetadata(registries);
+            legacy.remove("journal_id");
+            legacy.put("tasks", TaskPersistence.encodeAll(List.of(new TaskImpl(planted))));
+            final ControllerBlockEntity restored = reloadController(helper, controllerPos, legacy);
+            if (restored == null) {
+                helper.fail("could not reload the Controller");
+                return;
+            }
+            final List<Task> tasks = restored.runningTasks();
+            if (tasks.size() != 1 || !tasks.getFirst().getId().equals(planted.id())) {
+                helper.fail("a pre-journal world's job did not come back: " + tasks.size() + " task(s)");
+                return;
+            }
+            final net.minecraft.nbt.Tag originalCopy = legacy.get("tasks");
+            if (!originalCopy.equals(restored.saveWithFullMetadata(registries).get("tasks"))) {
+                helper.fail("the migrated jobs left the chunk (or changed) before the journal file held them");
+                return;
+            }
+            // Serialising the journal is not the file being written: the copy must survive it...
+            TaskJournal.get(helper.getLevel().getServer()).save(new CompoundTag(), registries);
+            final CompoundTag afterSave = restored.saveWithFullMetadata(registries);
+            if (!originalCopy.equals(afterSave.get("tasks"))) {
+                helper.fail("a journal save that only serialised (no disk acknowledgement) dropped the chunk's"
+                    + " only crash-recoverable copy");
+                return;
+            }
+            // ...and an unload/reload in the same session, which hits the in-memory entry.
+            final ControllerBlockEntity again = reloadController(helper, controllerPos, afterSave);
+            if (again == null) {
+                helper.fail("could not reload the Controller a second time");
+                return;
+            }
+            final long copies = again.runningTasks().stream().filter(t -> t.getId().equals(planted.id())).count();
+            if (copies != 1 || again.runningTasks().size() != 1) {
+                helper.fail("after a same-session reload the job is there " + copies + " time(s) among "
+                    + again.runningTasks().size());
+                return;
+            }
+            if (!originalCopy.equals(again.saveWithFullMetadata(registries).get("tasks"))) {
+                helper.fail("a same-session reload dropped the chunk's copy before the journal file held it");
+                return;
+            }
+            helper.succeed();
+        });
+    }
+
+    /** The migrating copy also survives a rebuild (the structure resized) before the first journal save. */
+    @GameTest(template = "empty8", timeoutTicks = 300)
+    public static void aMigratingControllerKeepsItsChunkCopyThroughAResize(final GameTestHelper helper) {
+        persistenceRig(helper, (controllerPos, controller) -> {
+            final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            final TaskSnapshot planted = jobWaitingForGlass();
+            final CompoundTag legacy = controller.saveWithFullMetadata(registries);
+            legacy.remove("journal_id");
+            legacy.put("tasks", TaskPersistence.encodeAll(List.of(new TaskImpl(planted))));
+            final ControllerBlockEntity migrating = reloadController(helper, controllerPos, legacy);
+            if (migrating == null) {
+                helper.fail("could not reload the Controller");
+                return;
+            }
+            helper.setBlock(new BlockPos(1, 1, 1), RsmcBlocks.PATTERN_STORAGE.get());
+            helper.runAfterDelay(80L, () -> {
+                if (!(helper.getBlockEntity(controllerPos) instanceof ControllerBlockEntity after) || after == migrating) {
+                    helper.fail("the Controller was not rebuilt, so this proves nothing about the hand-over");
+                    return;
+                }
+                final long copies = after.runningTasks().stream().filter(t -> t.getId().equals(planted.id())).count();
+                if (copies != 1 || !legacy.get("tasks").equals(after.saveWithFullMetadata(registries).get("tasks"))) {
+                    helper.fail("after the resize: job present " + copies + " time(s); chunk copy kept: "
+                        + after.saveWithFullMetadata(registries).contains("tasks"));
+                    return;
+                }
+                helper.succeed();
+            });
+        });
+    }
+
+    /**
+     * A block entity replaced in place without the old one being removed first: the newcomer can join
+     * the level before the old one's setRemoved, so the jobs have to move at registration.
+     */
+    @GameTest(template = "empty8", timeoutTicks = 200)
+    public static void aControllerReplacedInPlaceHandsOverItsJobs(final GameTestHelper helper) {
+        persistenceRig(helper, (controllerPos, controller) -> {
+            final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            final TaskSnapshot planted = jobWaitingForGlass();
+            controller.node().addTask(new TaskImpl(planted));
+            final CompoundTag saved = controller.saveWithFullMetadata(registries);
+            // Without its saved size, so the newcomer does not join the network inside clearRemoved while
+            // the old container is still on it (RS refuses two containers at one position; that ordering
+            // is RS's, not the journal's). What this test is about is the jobs, which move at registration.
+            saved.remove("capacity");
+            final BlockPos absolute = helper.absolutePos(controllerPos);
+            final BlockEntity fresh = RsmcBlockEntities.CONTROLLER.get().create(absolute, helper.getBlockState(controllerPos));
+            if (!(fresh instanceof ControllerBlockEntity replacement)) {
+                helper.fail("could not build a replacement Controller");
+                return;
+            }
+            replacement.loadWithComponents(saved, registries);
+            // What LevelChunk.setBlockEntity does to the newcomer before it removes the old one: setLevel,
+            // clearRemoved. Done by hand and without the swap itself, because RS cannot remove a container
+            // once another block entity answers its capability at that position (a direct swap fails inside
+            // RS whatever this mod does; vanilla setBlock, /clone and structures remove the old one first).
+            replacement.setLevel(helper.getLevel());
+            replacement.clearRemoved();
+            final long copies = replacement.runningTasks().stream().filter(t -> t.getId().equals(planted.id())).count();
+            if (copies != 1) {
+                helper.fail("the replacement holds the job " + copies + " time(s)");
+                return;
+            }
+            helper.succeed();
+        });
+    }
+
+    /** /clone and /data merge apply NBT after placement: the registered journal id must not change. */
+    @GameTest(template = "empty8", timeoutTicks = 200)
+    public static void nbtAppliedAfterPlacementKeepsTheJournalId(final GameTestHelper helper) {
+        persistenceRig(helper, (controllerPos, controller) -> {
+            final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            final java.util.UUID registered = controller.journalId();
+            final CompoundTag other = controller.saveWithFullMetadata(registries);
+            other.putUUID("journal_id", java.util.UUID.randomUUID());
+            other.put("tasks", TaskPersistence.encodeAll(List.of(new TaskImpl(jobWaitingForGlass()))));
+            controller.loadWithComponents(other, registries);
+            if (!controller.journalId().equals(registered) || !controller.runningTasks().isEmpty()) {
+                helper.fail("NBT applied to a registered Controller changed its journal id or brought jobs in");
+                return;
+            }
+            helper.succeed();
+        });
+    }
+
+    /** An empty journal entry is an answer: older jobs left in the chunk must not come back. */
+    @GameTest(template = "empty8", timeoutTicks = 200)
+    public static void anEmptyJournalEntryBeatsStaleChunkJobs(final GameTestHelper helper) {
+        persistenceRig(helper, (controllerPos, controller) -> {
+            final HolderLookup.Provider registries = helper.getLevel().registryAccess();
+            final CompoundTag saved = controller.saveWithFullMetadata(registries);
+            saved.put("tasks", TaskPersistence.encodeAll(List.of(new TaskImpl(jobWaitingForGlass()))));
+            final ControllerBlockEntity restored = reloadController(helper, controllerPos, saved);
+            if (restored == null) {
+                helper.fail("could not reload the Controller");
+                return;
+            }
+            if (!restored.runningTasks().isEmpty()) {
+                helper.fail("a finished-and-gone job came back from the chunk although the journal says"
+                    + " this Controller has none");
+                return;
+            }
+            helper.succeed();
+        });
+    }
+
+    /**
+     * A Controller placed where another stood does not inherit its jobs, even when the journal still
+     * holds them (a crash before the next save leaves exactly that).
+     */
+    @GameTest(template = "empty8", timeoutTicks = 200)
+    public static void aControllerPlacedWhereOneStoodDoesNotInheritItsJobs(final GameTestHelper helper) {
+        persistenceRig(helper, (controllerPos, controller) -> {
+            controller.node().addTask(new TaskImpl(jobWaitingForGlass()));
+            final java.util.UUID oldId = controller.journalId();
+            // No NBT: a brand-new block entity, as placing a Controller makes.
+            final ControllerBlockEntity placed = reloadController(helper, controllerPos, null);
+            if (placed == null) {
+                helper.fail("could not place a new Controller block entity");
+                return;
+            }
+            if (!placed.runningTasks().isEmpty() || placed.journalId().equals(oldId)) {
+                helper.fail("a new Controller took over " + placed.runningTasks().size()
+                    + " job(s) from the one that stood here before");
                 return;
             }
             helper.succeed();
