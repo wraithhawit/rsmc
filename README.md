@@ -5,6 +5,11 @@ Build a hollow box of frame, casing, CPU and pattern storage blocks — up to 16
 crafts as one machine. Faster than a wall of autocrafters, and it is one structure instead of a
 hundred blocks.
 
+It also adds the **Wireless Autocrafting Card**, an upgrade for ordinary RS autocrafters: one
+autocrafter sends each processing step's items to up to 16 linked blocks — the injectors of a
+fusion crafter, the pedestals of an infusion altar, the input buses of a multiblock machine. See
+[The Wireless Autocrafting Card](#the-wireless-autocrafting-card).
+
 ## Download
 
 **[Latest release →](https://github.com/wraithhawit/rsmc/releases/latest)**
@@ -20,7 +25,7 @@ and `/rsmbac info` prints the version on every path.
 |---|---|
 | Requires | Minecraft 1.21.1, NeoForge 21.1.234+, **Refined Storage 2.0.9+** |
 | In game | Look at any block of the structure and run `/rsmbac info` — it describes the structure, or names the failure, its position and what that position wanted |
-| Config | `config/rsmbac-common.toml`: `maxStructureEdge` (largest structure per axis, 4–16, default 16), `maxCraftingMillisPerTick` (crafting's share of a tick, default 5), `maxPatternPushMicrosPerTick` (default 2000). Each is explained in the file |
+| Config | `config/rsmbac-common.toml`: `maxStructureEdge` (largest structure per axis, 4–16, default 16), `maxCraftingMillisPerTick` (crafting's share of a tick, default 5), `maxPatternPushMicrosPerTick` (default 2000), `wirelessCardRange` (how far a card's links may be from its autocrafter, 1–256, default 16). Each is explained in the file |
 | Worlds | A world built with 0.1.x loses these blocks: the mod id changed `rsmc` → `rsmbac` in 0.2.0 and no registry knows the old namespace |
 
 > **Status: it crafts, and it is young.** The structure, the network node, the pattern screen
@@ -116,6 +121,69 @@ structure form, and which block is wrong — because there is no such thing as a
 shape with no expected form. A box gives every failure a coordinate *and* the role that position
 needed to fill.
 
+## The Wireless Autocrafting Card
+
+An upgrade for a Refined Storage **Autocrafter** (Cable Tiers' tiered autocrafters take it too).
+With a card in its upgrade slots, the autocrafter no longer pushes into the block it faces: it sends
+each processing step's items to the blocks linked on the card. It does not need the multiblock
+structure; it works on any RS network.
+
+Built for machines whose inputs are spread over several blocks: Draconic Evolution fusion crafting
+(core + injectors), Mystical Agriculture infusion (altar + pedestals), or a multiblock machine with
+several input buses.
+
+**Recipe:** a Range Upgrade above and below an Upgrade, with an Advanced Processor on each side.
+Crafting the card on its own clears its links.
+
+### Setting it up
+
+1. **Sneak + use** a block to link it. The side you click is the side items go in. Sneak + use a
+   linked block again to unlink it. Up to 16 links, same dimension, within `wirelessCardRange`
+   (default 16) of the autocrafter.
+2. **Sneak + use in the air** to change how items are split (below). **Use in the air** lists the
+   links in chat.
+3. Put the card in the autocrafter's upgrade slots, and point the autocrafter at a block **without**
+   an inventory (air is fine).
+
+**Link 1 is the machine.** A block without an item inventory, such as a multiblock controller, can
+only be linked first. It gets no items; it says which machine the autocrafter serves. Every link
+after it must have an inventory on the clicked side. With
+[rstweaks](https://github.com/wraithhawit/rstweaks) installed, the autocrafter is also named after
+link 1 in RS's autocrafting screens.
+
+### Distribution modes
+
+| mode | what each step does | good for |
+|---|---|---|
+| **Fill in link order** | fills link 1 (or the first link with an inventory), then the next | input buses of one machine |
+| **One item per block** | one item into each link in turn | DE injectors, which can hold a single item |
+| **Pattern slot N to block N** | the pattern's input slot N goes to link N | fusion and infusion: centre item first, then one per injector or pedestal |
+| **One batch per block (round robin)** | the whole step into the next link that can take all of it | several identical machines |
+
+A step is only sent when every item fits where its mode puts it. If it does not fit, the step waits
+in Refined Storage's task with its items, nothing is sent, and the reason is logged. In
+the rare case that a block takes less than it said it would, the rest is owed: saved with the world
+and retried every second. If the block has had no inventory for a minute, the owed items are
+dropped at it.
+
+The card does not handle redstone. Use RS's own lock modes or a redstone setup as you would without
+it. It uses 8 FE/t.
+
+### Limits
+
+- **Items only.** A step with a fluid input is refused.
+- **One autocrafter per faced block.** If two carded autocrafters face the same block, the card
+  refuses to work.
+- **Cable Tiers sided input** patterns are refused with a card: the card decides which face each
+  item goes to.
+- Linked blocks must be in the same dimension as the autocrafter.
+
+### For other mods
+
+`WirelessCardApi` reports each delivery to listeners (`addDeliveryListener`), says whether a block
+entity has a card (`hasCard`), and gives a carded autocrafter's machine (`machine`). gttweaks uses
+the listener to set GregTech programmed circuits on the buses the card delivered to.
+
 ## Scope
 
 rsmbac accelerates **crafting patterns** — the ones RS runs internally.
@@ -123,6 +191,9 @@ rsmbac accelerates **crafting patterns** — the ones RS runs internally.
 **Processing patterns** push ingredients into a machine and wait for it, so their speed is the
 machine's, not the crafter's. Those still want an ordinary pattern provider next to the machine.
 You cannot parallelise a furnace by building a bigger cube.
+
+(For a machine whose inputs go into several blocks, see the
+[Wireless Autocrafting Card](#the-wireless-autocrafting-card).)
 
 Since 0.9.0 the structure **refuses them** rather than accepting them and doing nothing. The pattern
 screen and the Pattern Port both say no, and one already sitting in a world is left in its slot but
@@ -144,7 +215,13 @@ smithing table patterns are internal recipes and work normally.
 - [x] Patterns piped in through a **Pattern Port**, and pulled back out one at a time
 - [x] Headless suites, run on every `build` — 36 shape cases, 79 asset checks, 56 recipe
       scenarios, 22 refresh scenarios
-- [x] Gametests against a real level — 18, run by `runGameTestServer`
+- [x] Gametests against a real level — 68, run by `runGameTestServer`
+- [x] **Wireless Autocrafting Card** — one RS autocrafter feeding up to 16 linked blocks, four
+      distribution modes; tested with Draconic Evolution fusion, Mystical Agriculture infusion,
+      GregTech and Modern Industrialization multiblocks, AE2, Mekanism, Functional Storage and
+      Sophisticated Storage
+- [x] Crafting jobs saved with Refined Storage's own storage data, so a crash cannot restore jobs
+      and storage from different moments
 - [x] Real block textures (#7), by lavasurf — with Athena the walls and the frames join, the
       Controller and Port sit in the wall as framed panels, and the running screen glows under
       labPBR shaders
