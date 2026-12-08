@@ -8,6 +8,11 @@ gets an entry in each.
 The rule is adopted from rstweaks, where it was learned the hard way: versions 0.2.18
 through 0.2.46 of that mod were never written down and the detail is unrecoverable.
 
+0.12.14
+-------
+The Wireless Autocrafting Card has its drawn texture, by lavasurf, in place of the generated
+placeholder. Art only: no code, model or data change.
+
 0.12.13
 -------
 Crafting jobs are saved in a TaskJournal (rsmbac_tasks, overworld data, written with Refined

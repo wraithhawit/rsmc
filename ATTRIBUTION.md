@@ -66,3 +66,6 @@ The block textures — Frame, Casing, Crafter Controller, Pattern Port, the CPU 
 Storage, their connected-texture tiles and the Controller's glow map — are by **lavasurf**, drawn
 for rsmbac. `textures/block/TEXTURES.md` records which files are drawn and which are generated from
 them.
+
+The Wireless Autocrafting Card's item texture, `textures/item/wireless_card.png`, is also by
+**lavasurf**, drawn for rsmbac.

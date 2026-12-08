@@ -5,6 +5,14 @@ exact build.
 
 `VERSIONS.txt` is the short form of this file — one or two lines per version. Both are maintained;
 this one carries the reasoning, that one is the index.
+## 0.12.14
+
+**The Wireless Autocrafting Card's texture is drawn art, by lavasurf.**
+
+`textures/item/wireless_card.png` replaced in place (16×16 RGBA, same as the placeholder), so the
+item model is unchanged. Nothing else changed: no code, recipe or data difference from 0.12.13.
+`textures/item/TEXTURES.md` and `ATTRIBUTION.md` now credit it.
+
 ## 0.12.13
 
 **Crash-safe job saving: jobs live in a `TaskJournal`, not the Controller's chunk.**
