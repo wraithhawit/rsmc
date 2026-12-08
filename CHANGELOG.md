@@ -5,6 +5,20 @@ exact build.
 
 `VERSIONS.txt` is the short form of this file — one or two lines per version. Both are maintained;
 this one carries the reasoning, that one is the index.
+## 0.12.15
+
+**Packaging: `ATTRIBUTION.md` and `LICENSE` ship in the jar.**
+
+Found by Astra's pre-upload check of the 0.12.14 jar. `ATTRIBUTION.md` holds the MIT notices for the
+assets derived from Refined Storage and Cable Tiers, and says it ships in the jar, which is what
+those licences require. Nothing in the build put it there, and no jar before this one had it. The
+`jar` task now adds it and `LICENSE` at the jar root.
+
+The fresh-profile test (MC 1.21.1, NeoForge 21.1.234, RS 2.0.9, nothing else but the test bot) showed
+the jar's only two log ERRORs: `Invalid path in pack: rsmbac:textures/{block,item}/TEXTURES.md`.
+Resource paths must be lower case, so Minecraft rejects the notes that sit beside the art. They stay
+in the source tree and no longer go into the jar. No code, asset or data change from 0.12.14.
+
 ## 0.12.14
 
 **The Wireless Autocrafting Card's texture is drawn art, by lavasurf.**

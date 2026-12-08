@@ -8,6 +8,12 @@ gets an entry in each.
 The rule is adopted from rstweaks, where it was learned the hard way: versions 0.2.18
 through 0.2.46 of that mod were never written down and the detail is unrecoverable.
 
+0.12.15
+-------
+Packaging only: ATTRIBUTION.md and LICENSE now ship at the jar root. ATTRIBUTION.md said it was in
+the jar; no jar before this one had it. The two textures/*/TEXTURES.md notes no longer ship (each
+logged an "Invalid path in pack" ERROR at startup). No code, asset or data change from 0.12.14.
+
 0.12.14
 -------
 The Wireless Autocrafting Card has its drawn texture, by lavasurf, in place of the generated

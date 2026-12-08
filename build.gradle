@@ -191,9 +191,21 @@ tasks.withType(ProcessResources).configureEach {
     ]
     inputs.properties replaceProperties
 
+    // The TEXTURES.md notes live beside the art in the source tree; in the jar Minecraft logs each
+    // one as an ERROR ("Invalid path in pack": resource paths must be lower case). 0.12.15.
+    exclude '**/TEXTURES.md'
+
     filesMatching(['META-INF/neoforge.mods.toml']) {
         expand replaceProperties
     }
+}
+
+// ATTRIBUTION.md carries the MIT notices for the assets derived from other mods; those licences
+// require the notice to travel with the files, so it ships at the jar root (with LICENSE).
+// Missing from every jar before 0.12.15.
+tasks.named('jar', Jar) {
+    from(rootProject.file('ATTRIBUTION.md'))
+    from(rootProject.file('LICENSE'))
 }
 
 tasks.withType(JavaCompile).configureEach {
